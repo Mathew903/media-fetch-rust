@@ -34,6 +34,7 @@ function createMockService() {
     revealInExplorer: vi.fn().mockResolvedValue(undefined),
     openFile: vi.fn().mockResolvedValue(undefined),
     pickDownloadDir: vi.fn().mockResolvedValue('D:\\Videos'),
+    pickCookiesFile: vi.fn().mockResolvedValue('C:\\Users\\test\\cookies.txt'),
     readClipboardText: vi.fn().mockResolvedValue('https://www.instagram.com/reel/CxExample/'),
     onDownloadProgress: vi.fn().mockImplementation(async (handler) => {
       progressListener = handler;
@@ -84,7 +85,8 @@ describe('useMediaDownloader', () => {
     });
 
     expect(service.fetchMediaInfo).toHaveBeenCalledWith(
-      'https://www.youtube.com/watch?v=jNQXAC9IVRw'
+      'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+      { mode: 'none' }
     );
     expect(result.current.previewStatus).toBe('ready');
     expect(result.current.mediaInfo?.title).toBe('Me at the zoo');
@@ -158,6 +160,7 @@ describe('useMediaDownloader', () => {
       videoHeight: 1080,
       audioBitrate: null,
       outputDir: 'C:\\Users\\test\\Downloads',
+      cookies: { mode: 'none' },
     });
     expect(result.current.isDownloading).toBe(true);
 
@@ -247,5 +250,96 @@ describe('useMediaDownloader', () => {
 
     expect(result.current.outputDir).toBe('D:\\Videos');
     expect(window.localStorage.getItem('mediafetch:outputDir')).toBe('D:\\Videos');
+  });
+
+  it('persists cookieSource in localStorage and passes it to fetch and download', async () => {
+    const { service } = createMockService();
+    const { result } = renderHook(() => useMediaDownloader(service));
+
+    await waitFor(() => {
+      expect(result.current.outputDir).toBe('C:\\Users\\test\\Downloads');
+    });
+
+    act(() => {
+      result.current.handleCookieSourceChange({ mode: 'browser', browser: 'firefox' });
+    });
+
+    expect(result.current.cookieSource).toEqual({ mode: 'browser', browser: 'firefox' });
+    expect(window.localStorage.getItem('mediafetch.cookieSource')).toBe(
+      JSON.stringify({ mode: 'browser', browser: 'firefox' })
+    );
+
+    await act(async () => {
+      await result.current.handleFetchInfo(SAMPLE_MEDIA.webpageUrl);
+    });
+
+    expect(service.fetchMediaInfo).toHaveBeenCalledWith(SAMPLE_MEDIA.webpageUrl, {
+      mode: 'browser',
+      browser: 'firefox',
+    });
+
+    await act(async () => {
+      await result.current.handlePickCookiesFile();
+    });
+
+    expect(result.current.cookieSource).toEqual({
+      mode: 'file',
+      path: 'C:\\Users\\test\\cookies.txt',
+    });
+
+    await act(async () => {
+      await result.current.handleStartDownload();
+    });
+
+    expect(service.startDownload).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cookies: { mode: 'file', path: 'C:\\Users\\test\\cookies.txt' },
+      })
+    );
+  });
+
+  it('formats friendly Spanish errors for bot checks and locked browser cookie DBs', async () => {
+    const { service, emitProgress } = createMockService();
+    vi.mocked(service.fetchMediaInfo).mockRejectedValueOnce(
+      "ERROR: [youtube] abc: Sign in to confirm you're not a bot."
+    );
+
+    const { result } = renderHook(() => useMediaDownloader(service));
+
+    await waitFor(() => {
+      expect(result.current.outputDir).toBe('C:\\Users\\test\\Downloads');
+    });
+
+    await act(async () => {
+      await result.current.handleFetchInfo(SAMPLE_MEDIA.webpageUrl);
+    });
+
+    expect(result.current.previewError).toBe(
+      'YouTube pidió verificar tu sesión. Elegí un navegador (recomendado: Firefox) o un archivo cookies.txt en «Sesión» más abajo y volvé a intentar.'
+    );
+
+    await act(async () => {
+      await result.current.handleFetchInfo(SAMPLE_MEDIA.webpageUrl);
+    });
+
+    await act(async () => {
+      await result.current.handleStartDownload();
+    });
+
+    act(() => {
+      emitProgress({
+        downloadId: 'dl-1',
+        status: 'error',
+        percent: 0,
+        speed: null,
+        eta: null,
+        filePath: null,
+        error: 'ERROR: Could not copy Chrome cookie database (DPAPI)',
+      });
+    });
+
+    expect(result.current.downloadError).toBe(
+      'Windows bloqueó la lectura de cookies de ese navegador mientras está abierto. Cerralo o usá Firefox / un archivo cookies.txt.'
+    );
   });
 });

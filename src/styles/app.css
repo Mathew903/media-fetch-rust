@@ -603,6 +603,15 @@ body {
   text-overflow: ellipsis;
 }
 
+.session-select {
+  width: auto;
+  min-width: 150px;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
 /* Progress Panel */
 .progress-panel {
   border-radius: var(--radius-md);

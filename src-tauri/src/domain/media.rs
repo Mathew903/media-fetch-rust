@@ -38,6 +38,25 @@ pub struct MediaInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum CookieSource {
+    None,
+    Browser { browser: String },
+    File { path: String },
+}
+
+pub fn validate_browser(browser: &str) -> Result<&str, String> {
+    let trimmed = browser.trim();
+    match trimmed {
+        "firefox" | "chrome" | "edge" | "brave" | "opera" => Ok(trimmed),
+        _ => Err(format!(
+            "Unsupported browser '{}'. Allowed browsers: firefox, chrome, edge, brave, opera.",
+            browser
+        )),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadRequest {
     pub url: String,
@@ -46,6 +65,8 @@ pub struct DownloadRequest {
     pub video_height: Option<u32>,
     pub audio_bitrate: Option<u32>,
     pub output_dir: String,
+    #[serde(default)]
+    pub cookies: Option<CookieSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -193,5 +214,41 @@ mod tests {
         assert_eq!(serde_json::to_string(&Platform::Instagram).unwrap(), "\"instagram\"");
         assert_eq!(serde_json::to_string(&MediaFormat::Mp4).unwrap(), "\"mp4\"");
         assert_eq!(serde_json::to_string(&MediaFormat::Mp3).unwrap(), "\"mp3\"");
+    }
+
+    #[test]
+    fn validates_allowed_browsers() {
+        for browser in ["firefox", "chrome", "edge", "brave", "opera"] {
+            assert_eq!(validate_browser(browser).unwrap(), browser);
+        }
+        assert_eq!(validate_browser("  firefox  ").unwrap(), "firefox");
+        assert!(validate_browser("safari").is_err());
+        assert!(validate_browser("").is_err());
+        assert!(validate_browser("firefox --exec calc").is_err());
+    }
+
+    #[test]
+    fn cookie_source_serde_roundtrip() {
+        let none = CookieSource::None;
+        let none_json = serde_json::to_string(&none).unwrap();
+        assert_eq!(none_json, r#"{"mode":"none"}"#);
+        assert_eq!(serde_json::from_str::<CookieSource>(&none_json).unwrap(), none);
+
+        let browser = CookieSource::Browser {
+            browser: "firefox".to_string(),
+        };
+        let browser_json = serde_json::to_string(&browser).unwrap();
+        assert_eq!(browser_json, r#"{"mode":"browser","browser":"firefox"}"#);
+        assert_eq!(
+            serde_json::from_str::<CookieSource>(&browser_json).unwrap(),
+            browser
+        );
+
+        let file = CookieSource::File {
+            path: "C:\\cookies.txt".to_string(),
+        };
+        let file_json = serde_json::to_string(&file).unwrap();
+        assert_eq!(file_json, r#"{"mode":"file","path":"C:\\cookies.txt"}"#);
+        assert_eq!(serde_json::from_str::<CookieSource>(&file_json).unwrap(), file);
     }
 }

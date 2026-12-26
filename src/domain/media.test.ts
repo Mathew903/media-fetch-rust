@@ -5,6 +5,7 @@ import {
   extractFilename,
   formatDuration,
   formatFileSize,
+  formatMediaError,
   formatProgressStats,
   formatVideoQualityOption,
   getProgressPhaseLabel,
@@ -164,5 +165,33 @@ describe('progress and filename helpers', () => {
   it('extracts filenames from Windows and POSIX paths', () => {
     expect(extractFilename('C:\\Users\\matias\\Downloads\\video.mp4')).toBe('video.mp4');
     expect(extractFilename('/tmp/audio.mp3')).toBe('audio.mp3');
+  });
+});
+
+describe('formatMediaError', () => {
+  it('returns friendly Spanish guidance for YouTube bot verification errors', () => {
+    const expected =
+      'YouTube pidió verificar tu sesión. Elegí un navegador (recomendado: Firefox) o un archivo cookies.txt en «Sesión» más abajo y volvé a intentar.';
+
+    expect(
+      formatMediaError("ERROR: [youtube] abc: Sign in to confirm you're not a bot.")
+    ).toBe(expected);
+    expect(formatMediaError('Please prove you are not a bot')).toBe(expected);
+  });
+
+  it('returns friendly Spanish guidance for Windows locked browser cookie errors', () => {
+    const expected =
+      'Windows bloqueó la lectura de cookies de ese navegador mientras está abierto. Cerralo o usá Firefox / un archivo cookies.txt.';
+
+    expect(formatMediaError('ERROR: Could not copy Chrome cookie database.')).toBe(expected);
+    expect(formatMediaError('Failed to decrypt with DPAPI')).toBe(expected);
+    expect(formatMediaError('sqlite3.OperationalError: database is locked')).toBe(expected);
+    expect(formatMediaError('App-Bound Encryption prevented cookie decryption')).toBe(expected);
+  });
+
+  it('cleans generic error prefixes while preserving unknown messages', () => {
+    expect(formatMediaError('  ERROR: Video unavailable  ')).toBe('Video unavailable');
+    expect(formatMediaError('Video privado')).toBe('Video privado');
+    expect(formatMediaError('   ')).toBe('');
   });
 });

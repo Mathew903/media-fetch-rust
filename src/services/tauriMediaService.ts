@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import type {
+  CookieSource,
   DependenciesStatus,
   DownloadProgressEvent,
   DownloadRequest,
@@ -11,12 +12,13 @@ import type {
 export interface MediaService {
   checkDependencies(): Promise<DependenciesStatus>;
   getDefaultDownloadDir(): Promise<string>;
-  fetchMediaInfo(url: string): Promise<MediaInfo>;
+  fetchMediaInfo(url: string, cookies?: CookieSource): Promise<MediaInfo>;
   startDownload(request: DownloadRequest): Promise<string>;
   cancelDownload(downloadId: string): Promise<void>;
   revealInExplorer(path: string): Promise<void>;
   openFile(path: string): Promise<void>;
   pickDownloadDir(defaultPath?: string): Promise<string | null>;
+  pickCookiesFile(): Promise<string | null>;
   readClipboardText(): Promise<string>;
   onDownloadProgress(handler: (event: DownloadProgressEvent) => void): Promise<() => void>;
 }
@@ -30,8 +32,8 @@ export const tauriMediaService: MediaService = {
     return invoke<string>('get_default_download_dir');
   },
 
-  async fetchMediaInfo(url: string) {
-    return invoke<MediaInfo>('fetch_media_info', { url });
+  async fetchMediaInfo(url: string, cookies?: CookieSource) {
+    return invoke<MediaInfo>('fetch_media_info', { url, cookies });
   },
 
   async startDownload(request: DownloadRequest) {
@@ -55,6 +57,18 @@ export const tauriMediaService: MediaService = {
       directory: true,
       multiple: false,
       defaultPath: defaultPath || undefined,
+    });
+    if (typeof selected === 'string') {
+      return selected;
+    }
+    return null;
+  },
+
+  async pickCookiesFile() {
+    const selected = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: 'Cookies', extensions: ['txt'] }],
     });
     if (typeof selected === 'string') {
       return selected;

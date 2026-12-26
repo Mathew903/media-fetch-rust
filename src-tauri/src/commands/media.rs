@@ -4,7 +4,7 @@ use std::process::Command;
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
-use crate::domain::media::{DependencyStatus, DownloadRequest, MediaInfo};
+use crate::domain::media::{CookieSource, DependencyStatus, DownloadRequest, MediaInfo};
 use crate::services::binaries;
 use crate::services::ytdlp::{self, DownloadManager};
 
@@ -23,8 +23,11 @@ pub fn get_default_download_dir() -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn fetch_media_info(url: String) -> Result<MediaInfo, String> {
-    ytdlp::fetch_media_info(&url).await
+pub async fn fetch_media_info(
+    url: String,
+    cookies: Option<CookieSource>,
+) -> Result<MediaInfo, String> {
+    ytdlp::fetch_media_info(&url, cookies.as_ref()).await
 }
 
 #[tauri::command]

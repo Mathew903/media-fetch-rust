@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AUDIO_QUALITIES,
   type AudioBitrate,
+  type CookieBrowser,
+  type CookieSource,
   type DependenciesStatus,
   type DownloadProgressEvent,
   type MediaFormat,
@@ -10,6 +12,7 @@ import {
   type RecentDownload,
   detectPlatformFromUrl,
   extractFilename,
+  formatMediaError,
   isValidHttpUrl,
   normalizeUrlInput,
 } from '../domain/media';
@@ -18,6 +21,14 @@ import { type MediaService, tauriMediaService } from '../services/tauriMediaServ
 export type PreviewStatus = 'empty' | 'loading' | 'ready' | 'error';
 
 const OUTPUT_DIR_STORAGE_KEY = 'mediafetch:outputDir';
+const COOKIE_SOURCE_STORAGE_KEY = 'mediafetch.cookieSource';
+const ALLOWED_COOKIE_BROWSERS: readonly CookieBrowser[] = [
+  'firefox',
+  'chrome',
+  'edge',
+  'brave',
+  'opera',
+];
 
 function getStoredOutputDir(): string {
   if (typeof window === 'undefined') return '';
@@ -37,9 +48,47 @@ function saveOutputDir(dir: string): void {
   }
 }
 
+function getStoredCookieSource(): CookieSource {
+  if (typeof window === 'undefined') return { mode: 'none' };
+  try {
+    const raw = window.localStorage.getItem(COOKIE_SOURCE_STORAGE_KEY);
+    if (!raw) return { mode: 'none' };
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || !('mode' in parsed)) {
+      return { mode: 'none' };
+    }
+    const candidate = parsed as Record<string, unknown>;
+    if (candidate.mode === 'none') {
+      return { mode: 'none' };
+    }
+    if (
+      candidate.mode === 'browser' &&
+      typeof candidate.browser === 'string' &&
+      ALLOWED_COOKIE_BROWSERS.includes(candidate.browser as CookieBrowser)
+    ) {
+      return { mode: 'browser', browser: candidate.browser as CookieBrowser };
+    }
+    if (candidate.mode === 'file' && typeof candidate.path === 'string') {
+      return { mode: 'file', path: candidate.path };
+    }
+    return { mode: 'none' };
+  } catch {
+    return { mode: 'none' };
+  }
+}
+
+function saveCookieSource(source: CookieSource): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(COOKIE_SOURCE_STORAGE_KEY, JSON.stringify(source));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function toErrorMessage(error: unknown, fallback: string): string {
-  if (typeof error === 'string' && error.trim()) return error.trim();
-  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  if (typeof error === 'string' && error.trim()) return formatMediaError(error);
+  if (error instanceof Error && error.message.trim()) return formatMediaError(error.message);
   return fallback;
 }
 
@@ -54,6 +103,7 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
   const [selectedVideoHeight, setSelectedVideoHeight] = useState<number | null>(null);
   const [selectedAudioBitrate, setSelectedAudioBitrate] = useState<AudioBitrate>(320);
   const [outputDir, setOutputDir] = useState<string>(getStoredOutputDir);
+  const [cookieSource, setCookieSource] = useState<CookieSource>(getStoredCookieSource);
   const [isDownloading, setIsDownloading] = useState<boolean>(false);
   const [activeDownloadId, setActiveDownloadId] = useState<string | null>(null);
   const [progress, setProgress] = useState<DownloadProgressEvent | null>(null);
@@ -156,7 +206,9 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
           setActiveDownloadId(null);
           activeDownloadIdRef.current = null;
           activeMetaRef.current = null;
-          setDownloadError(event.error || 'No se pudo completar la descarga.');
+          setDownloadError(
+            event.error ? formatMediaError(event.error) : 'No se pudo completar la descarga.'
+          );
         }
       })
       .then((fn) => {
@@ -228,7 +280,7 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
       setDownloadError(null);
 
       try {
-        const info = await service.fetchMediaInfo(targetUrl);
+        const info = await service.fetchMediaInfo(targetUrl, cookieSource);
         if (requestSeq !== fetchSeqRef.current) {
           return;
         }
@@ -250,7 +302,7 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
         );
       }
     },
-    [service, url]
+    [cookieSource, service, url]
   );
 
   const handlePasteFromClipboard = useCallback(async () => {
@@ -290,6 +342,24 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
       // Ignore user cancellation / dialog failure
     }
   }, [outputDir, service]);
+
+  const handleCookieSourceChange = useCallback((next: CookieSource) => {
+    setCookieSource(next);
+    saveCookieSource(next);
+  }, []);
+
+  const handlePickCookiesFile = useCallback(async () => {
+    try {
+      const picked = await service.pickCookiesFile();
+      if (picked) {
+        const next: CookieSource = { mode: 'file', path: picked };
+        setCookieSource(next);
+        saveCookieSource(next);
+      }
+    } catch {
+      // Ignore user cancellation / dialog failure
+    }
+  }, [service]);
 
   const handleStartDownload = useCallback(async () => {
     if (!mediaInfo || isDownloading) return;
@@ -335,6 +405,7 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
         videoHeight: format === 'mp4' ? selectedVideoHeight : null,
         audioBitrate: format === 'mp3' ? selectedAudioBitrate : null,
         outputDir: targetDir,
+        cookies: cookieSource,
       });
 
       setActiveDownloadId(downloadId);
@@ -347,7 +418,7 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
       setProgress(null);
       setDownloadError(toErrorMessage(err, 'No se pudo iniciar la descarga.'));
     }
-  }, [format, isDownloading, mediaInfo, outputDir, selectedAudioBitrate, selectedVideoHeight, service, url]);
+  }, [cookieSource, format, isDownloading, mediaInfo, outputDir, selectedAudioBitrate, selectedVideoHeight, service, url]);
 
   const handleCancelDownload = useCallback(async () => {
     const id = activeDownloadIdRef.current;
@@ -392,6 +463,7 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
     selectedVideoHeight,
     selectedAudioBitrate,
     outputDir,
+    cookieSource,
     isDownloading,
     progress,
     downloadError,
@@ -405,6 +477,8 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
     handlePasteFromClipboard,
     handleClear,
     handlePickFolder,
+    handleCookieSourceChange,
+    handlePickCookiesFile,
     handleStartDownload,
     handleCancelDownload,
     handleOpenFile,

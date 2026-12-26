@@ -5,6 +5,7 @@ import { PlatformSelector } from './components/PlatformSelector';
 import { PreviewCard } from './components/PreviewCard';
 import { ProgressPanel } from './components/ProgressPanel';
 import { RecentDownloadsList } from './components/RecentDownloadsList';
+import { SessionCookiesRow } from './components/SessionCookiesRow';
 import { UpdateBanner } from './components/UpdateBanner';
 import { UrlInputSection } from './components/UrlInputSection';
 import { buildDownloadButtonLabel } from './domain/media';
@@ -101,6 +102,13 @@ export function App() {
             outputDir={downloader.outputDir}
             disabled={downloader.isDownloading}
             onChangeFolder={downloader.handlePickFolder}
+          />
+
+          <SessionCookiesRow
+            cookieSource={downloader.cookieSource}
+            disabled={downloader.isDownloading}
+            onChange={downloader.handleCookieSourceChange}
+            onPickCookiesFile={downloader.handlePickCookiesFile}
           />
 
           {downloader.isDownloading && downloader.progress && (

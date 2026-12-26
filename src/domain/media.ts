@@ -21,6 +21,13 @@ export interface MediaInfo {
   videoQualities: VideoQuality[];
 }
 
+export type CookieBrowser = 'firefox' | 'chrome' | 'edge' | 'brave' | 'opera';
+
+export type CookieSource =
+  | { mode: 'none' }
+  | { mode: 'browser'; browser: CookieBrowser }
+  | { mode: 'file'; path: string };
+
 export interface DownloadRequest {
   url: string;
   platform: Platform;
@@ -28,6 +35,7 @@ export interface DownloadRequest {
   videoHeight: number | null;
   audioBitrate: number | null;
   outputDir: string;
+  cookies?: CookieSource;
 }
 
 export type DownloadStatus =
@@ -260,4 +268,22 @@ export function extractFilename(filePath: string): string {
   const normalized = filePath.replace(/\\/g, '/');
   const segments = normalized.split('/').filter(Boolean);
   return segments[segments.length - 1] ?? filePath;
+}
+
+export function formatMediaError(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return '';
+  }
+
+  if (/Sign in to confirm|not a bot/i.test(trimmed)) {
+    return 'YouTube pidió verificar tu sesión. Elegí un navegador (recomendado: Firefox) o un archivo cookies.txt en «Sesión» más abajo y volvé a intentar.';
+  }
+
+  if (/Could not copy|DPAPI|database is locked|App-Bound/i.test(trimmed)) {
+    return 'Windows bloqueó la lectura de cookies de ese navegador mientras está abierto. Cerralo o usá Firefox / un archivo cookies.txt.';
+  }
+
+  const cleaned = trimmed.replace(/^ERROR:\s*/i, '').trim();
+  return cleaned || trimmed;
 }

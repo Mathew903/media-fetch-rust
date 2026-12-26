@@ -10,8 +10,8 @@ use tokio::process::Command as TokioCommand;
 use uuid::Uuid;
 
 use crate::domain::media::{
-    detect_platform, DownloadProgressEvent, DownloadRequest, MediaFormat, MediaInfo, Platform,
-    VideoQualityOption,
+    detect_platform, validate_browser, CookieSource, DownloadProgressEvent, DownloadRequest,
+    MediaFormat, MediaInfo, Platform, VideoQualityOption,
 };
 use crate::services::binaries::{
     apply_no_window_std, apply_no_window_tokio, resolve_ffmpeg, resolve_ytdlp,
@@ -222,23 +222,52 @@ pub fn parse_media_info_json(
     })
 }
 
+pub fn append_cookie_args(
+    args: &mut Vec<String>,
+    cookies: Option<&CookieSource>,
+) -> Result<(), String> {
+    match cookies {
+        Some(CookieSource::Browser { browser }) => {
+            let valid = validate_browser(browser)?;
+            args.push("--cookies-from-browser".to_string());
+            args.push(valid.to_string());
+        }
+        Some(CookieSource::File { path }) => {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                args.push("--cookies".to_string());
+                args.push(trimmed.to_string());
+            }
+        }
+        None | Some(CookieSource::None) => {}
+    }
+    Ok(())
+}
+
 /// Fetches media metadata using `yt-dlp --dump-single-json`.
-pub async fn fetch_media_info(url: &str) -> Result<MediaInfo, String> {
+pub async fn fetch_media_info(
+    url: &str,
+    cookies: Option<&CookieSource>,
+) -> Result<MediaInfo, String> {
     let platform = detect_platform(url)?;
     let ytdlp_path = resolve_ytdlp()
         .ok_or_else(|| "yt-dlp binary not found. Please ensure yt-dlp is installed.".to_string())?;
 
+    let mut args = vec![
+        "--dump-single-json".to_string(),
+        "--no-playlist".to_string(),
+        "--no-warnings".to_string(),
+        "--skip-download".to_string(),
+    ];
+    append_cookie_args(&mut args, cookies)?;
+    args.push("--".to_string());
+    args.push(url.trim().to_string());
+
     let mut cmd = TokioCommand::new(&ytdlp_path);
-    cmd.args([
-        "--dump-single-json",
-        "--no-playlist",
-        "--no-warnings",
-        "--skip-download",
-        "--",
-        url.trim(),
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.env("PYTHONUTF8", "1")
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     apply_no_window_tokio(&mut cmd);
 
     let output = cmd
@@ -283,7 +312,10 @@ pub fn ffmpeg_location_from_path(ffmpeg_path: &Path) -> PathBuf {
 }
 
 /// Builds the CLI argument vector for `yt-dlp` given a `DownloadRequest`.
-pub fn build_download_args(req: &DownloadRequest, ffmpeg_location: Option<&Path>) -> Vec<String> {
+pub fn build_download_args(
+    req: &DownloadRequest,
+    ffmpeg_location: Option<&Path>,
+) -> Result<Vec<String>, String> {
     let output_template = PathBuf::from(&req.output_dir)
         .join("%(title).120B.%(ext)s")
         .to_string_lossy()
@@ -307,6 +339,8 @@ pub fn build_download_args(req: &DownloadRequest, ffmpeg_location: Option<&Path>
         args.push("--ffmpeg-location".to_string());
         args.push(location.to_string_lossy().to_string());
     }
+
+    append_cookie_args(&mut args, req.cookies.as_ref())?;
 
     match req.format {
         MediaFormat::Mp4 => {
@@ -336,7 +370,7 @@ pub fn build_download_args(req: &DownloadRequest, ffmpeg_location: Option<&Path>
     args.push("--".to_string());
     args.push(req.url.trim().to_string());
 
-    args
+    Ok(args)
 }
 
 #[derive(Default)]
@@ -363,7 +397,7 @@ impl DownloadManager {
         let ffmpeg_location = resolve_ffmpeg().map(|p| ffmpeg_location_from_path(&p));
 
         let download_id = Uuid::new_v4().to_string();
-        let args = build_download_args(&req, ffmpeg_location.as_deref());
+        let args = build_download_args(&req, ffmpeg_location.as_deref())?;
 
         let _ = app.emit(
             "download-progress",
@@ -384,7 +418,8 @@ impl DownloadManager {
 
         tauri::async_runtime::spawn(async move {
             let mut cmd = TokioCommand::new(&ytdlp_path);
-            cmd.args(&args)
+            cmd.env("PYTHONUTF8", "1")
+                .args(&args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             apply_no_window_tokio(&mut cmd);
@@ -623,8 +658,9 @@ mod tests {
             video_height: Some(1080),
             audio_bitrate: None,
             output_dir: "C:\\Downloads".to_string(),
+            cookies: None,
         };
-        let args = build_download_args(&req, Some(Path::new("C:\\ffmpeg\\bin")));
+        let args = build_download_args(&req, Some(Path::new("C:\\ffmpeg\\bin"))).unwrap();
 
         assert!(args.contains(&"--concurrent-fragments".to_string()));
         assert!(args.contains(&"4".to_string()));
@@ -651,8 +687,9 @@ mod tests {
             video_height: None,
             audio_bitrate: None,
             output_dir: "C:\\Downloads".to_string(),
+            cookies: None,
         };
-        let args = build_download_args(&req, None);
+        let args = build_download_args(&req, None).unwrap();
 
         assert!(args.contains(
             &"bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string()
@@ -684,8 +721,9 @@ mod tests {
             video_height: None,
             audio_bitrate: Some(320),
             output_dir: "C:\\Music".to_string(),
+            cookies: None,
         };
-        let args = build_download_args(&req, None);
+        let args = build_download_args(&req, None).unwrap();
 
         assert!(args.contains(&"-x".to_string()));
         assert!(args.contains(&"--audio-format".to_string()));
@@ -695,6 +733,59 @@ mod tests {
         assert!(args.contains(&"--embed-thumbnail".to_string()));
         assert!(args.contains(&"--add-metadata".to_string()));
         assert!(!args.contains(&"--ffmpeg-location".to_string()));
+    }
+
+    #[test]
+    fn builds_download_args_with_cookie_sources() {
+        let base_req = DownloadRequest {
+            url: "https://www.youtube.com/watch?v=abc123".to_string(),
+            platform: Platform::Youtube,
+            format: MediaFormat::Mp4,
+            video_height: Some(720),
+            audio_bitrate: None,
+            output_dir: "C:\\Downloads".to_string(),
+            cookies: Some(CookieSource::Browser {
+                browser: "firefox".to_string(),
+            }),
+        };
+
+        let browser_args = build_download_args(&base_req, None).unwrap();
+        let idx = browser_args
+            .iter()
+            .position(|a| a == "--cookies-from-browser")
+            .expect("expected --cookies-from-browser flag");
+        assert_eq!(browser_args[idx + 1], "firefox");
+
+        let file_req = DownloadRequest {
+            cookies: Some(CookieSource::File {
+                path: "  C:\\Users\\test\\cookies.txt  ".to_string(),
+            }),
+            ..base_req.clone()
+        };
+        let file_args = build_download_args(&file_req, None).unwrap();
+        let idx = file_args
+            .iter()
+            .position(|a| a == "--cookies")
+            .expect("expected --cookies flag");
+        assert_eq!(file_args[idx + 1], "C:\\Users\\test\\cookies.txt");
+
+        let empty_file_req = DownloadRequest {
+            cookies: Some(CookieSource::File {
+                path: "   ".to_string(),
+            }),
+            ..base_req.clone()
+        };
+        let empty_file_args = build_download_args(&empty_file_req, None).unwrap();
+        assert!(!empty_file_args.contains(&"--cookies".to_string()));
+        assert!(!empty_file_args.contains(&"--cookies-from-browser".to_string()));
+
+        let invalid_browser_req = DownloadRequest {
+            cookies: Some(CookieSource::Browser {
+                browser: "safari".to_string(),
+            }),
+            ..base_req
+        };
+        assert!(build_download_args(&invalid_browser_req, None).is_err());
     }
 
     #[test]
