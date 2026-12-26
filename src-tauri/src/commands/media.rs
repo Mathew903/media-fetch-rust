@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::process::Command;
 
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
@@ -48,25 +47,20 @@ pub fn cancel_download(
 }
 
 #[tauri::command]
-pub fn reveal_in_explorer(path: String) -> Result<(), String> {
+pub fn reveal_in_explorer(app: AppHandle, path: String) -> Result<(), String> {
     let target = Path::new(&path);
     if !target.exists() {
         return Err(format!("Path does not exist: {}", path));
     }
 
-    #[cfg(windows)]
-    {
-        let select_arg = format!("/select,{}", path);
-        Command::new("explorer")
-            .arg(select_arg)
-            .spawn()
-            .map_err(|e| format!("Failed to open Explorer: {}", e))?;
-        Ok(())
-    }
-
-    #[cfg(not(windows))]
-    {
-        Err("reveal_in_explorer is only supported on Windows.".to_string())
+    if target.is_dir() {
+        app.opener()
+            .open_path(path, None::<&str>)
+            .map_err(|e| format!("Failed to open folder: {}", e))
+    } else {
+        app.opener()
+            .reveal_item_in_dir(target)
+            .map_err(|e| format!("Failed to reveal file in Explorer: {}", e))
     }
 }
 

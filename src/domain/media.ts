@@ -6,7 +6,7 @@ export type AudioBitrate = 320 | 192 | 128;
 
 export type ImageFormat = 'jpg' | 'png';
 
-export const APP_VERSION = '0.3.2';
+export const APP_VERSION = '0.3.3';
 
 export interface AppError {
   title: string;
