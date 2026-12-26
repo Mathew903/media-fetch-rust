@@ -8,7 +8,7 @@ use crate::services::binaries;
 use crate::services::ytdlp::{self, DownloadManager};
 
 #[tauri::command]
-pub fn check_dependencies() -> Result<DependencyStatus, String> {
+pub async fn check_dependencies() -> Result<DependencyStatus, String> {
     Ok(binaries::check_dependencies())
 }
 

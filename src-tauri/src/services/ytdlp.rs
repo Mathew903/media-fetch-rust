@@ -404,6 +404,12 @@ pub fn build_download_args(
     let mut args = vec![
         "--concurrent-fragments".to_string(),
         "4".to_string(),
+        "--retries".to_string(),
+        "3".to_string(),
+        "--fragment-retries".to_string(),
+        "3".to_string(),
+        "--extractor-retries".to_string(),
+        "2".to_string(),
         "--no-playlist".to_string(),
         "--progress".to_string(),
         "--newline".to_string(),

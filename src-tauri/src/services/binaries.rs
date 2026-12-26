@@ -187,43 +187,13 @@ pub fn resolve_deno() -> Option<PathBuf> {
     find_in_path(plain_name)
 }
 
-/// Checks availability and version of `yt-dlp` and availability of `ffmpeg`.
+/// Checks availability of `yt-dlp` and `ffmpeg` via fast filesystem resolution
+/// without spawning external binaries on app startup.
 pub fn check_dependencies() -> DependencyStatus {
-    let (ytdlp_found, ytdlp_version) = match resolve_ytdlp() {
-        Some(path) => {
-            let mut cmd = Command::new(&path);
-            cmd.arg("--version");
-            apply_no_window_std(&mut cmd);
-            match cmd.output() {
-                Ok(out) if out.status.success() => {
-                    let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    let version_opt = if version.is_empty() {
-                        None
-                    } else {
-                        Some(version)
-                    };
-                    (true, version_opt)
-                }
-                _ => (false, None),
-            }
-        }
-        None => (false, None),
-    };
-
-    let ffmpeg_found = match resolve_ffmpeg() {
-        Some(path) => {
-            let mut cmd = Command::new(&path);
-            cmd.arg("-version");
-            apply_no_window_std(&mut cmd);
-            cmd.output().map(|o| o.status.success()).unwrap_or(false)
-        }
-        None => false,
-    };
-
     DependencyStatus {
-        ytdlp_found,
-        ytdlp_version,
-        ffmpeg_found,
+        ytdlp_found: resolve_ytdlp().is_some(),
+        ytdlp_version: None,
+        ffmpeg_found: resolve_ffmpeg().is_some(),
     }
 }
 
