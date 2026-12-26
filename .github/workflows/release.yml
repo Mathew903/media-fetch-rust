@@ -1,0 +1,81 @@
+name: Release MediaFetch
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download sidecar binaries (yt-dlp, ffmpeg, ffprobe)
+        shell: pwsh
+        run: |
+          $binDir = "src-tauri/binaries"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+
+          # Download yt-dlp
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" `
+            -OutFile "$binDir/yt-dlp-x86_64-pc-windows-msvc.exe"
+
+          # Download ffmpeg essentials (includes ffmpeg.exe and ffprobe.exe)
+          $ffmpegZip = "$env:TEMP/ffmpeg-release-essentials.zip"
+          $ffmpegExtract = "$env:TEMP/ffmpeg-extract"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" `
+            -OutFile $ffmpegZip
+          Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegExtract -Force
+
+          $ffmpegExe = Get-ChildItem -Path $ffmpegExtract -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobeExe = Get-ChildItem -Path $ffmpegExtract -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+
+          if (-not $ffmpegExe -or -not $ffprobeExe) {
+            throw "Could not find ffmpeg.exe or ffprobe.exe in downloaded archive."
+          }
+
+          Copy-Item -Path $ffmpegExe.FullName -Destination "$binDir/ffmpeg-x86_64-pc-windows-msvc.exe" -Force
+          Copy-Item -Path $ffprobeExe.FullName -Destination "$binDir/ffprobe-x86_64-pc-windows-msvc.exe" -Force
+
+          Get-ChildItem -Path $binDir
+
+      - name: Build and publish signed Tauri release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'MediaFetch ${{ github.ref_name }}'
+          releaseBody: 'Instalador de MediaFetch para Windows con soporte de actualizaciones automáticas.'
+          releaseDraft: false
+          prerelease: false

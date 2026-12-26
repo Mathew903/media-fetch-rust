@@ -1,0 +1,26 @@
+[package]
+name = "mediafetch"
+version = "0.1.0"
+description = "MediaFetch - Desktop media downloader powered by yt-dlp and FFmpeg"
+authors = ["MediaFetch"]
+edition = "2021"
+
+[lib]
+name = "mediafetch_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["process", "io-util", "sync", "rt-multi-thread", "macros"] }
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+dirs = "5"

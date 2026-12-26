@@ -1,0 +1,733 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command as TokioCommand;
+use uuid::Uuid;
+
+use crate::domain::media::{
+    detect_platform, DownloadProgressEvent, DownloadRequest, MediaFormat, MediaInfo, Platform,
+    VideoQualityOption,
+};
+use crate::services::binaries::{
+    apply_no_window_std, apply_no_window_tokio, resolve_ffmpeg, resolve_ytdlp,
+};
+
+const PROGRESS_TEMPLATE: &str =
+    "download:PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.status)s";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedProgress {
+    pub percent: f64,
+    pub speed: Option<String>,
+    pub eta: Option<String>,
+    pub status: String,
+}
+
+fn clean_metric(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("na")
+        || trimmed.eq_ignore_ascii_case("n/a")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("unknown")
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Parses a progress line emitted by yt-dlp using `PROGRESS_TEMPLATE`:
+/// `PROG|<percent>|<speed>|<eta>|<status>`
+pub fn parse_progress_line(line: &str) -> Option<ParsedProgress> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("PROG|")?;
+    let parts: Vec<&str> = rest.split('|').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+
+    let percent_raw = parts[0].trim().trim_end_matches('%').trim();
+    let percent = percent_raw
+        .parse::<f64>()
+        .ok()
+        .map(|v| v.clamp(0.0, 100.0))
+        .unwrap_or(0.0);
+
+    let speed = clean_metric(parts[1]);
+    let eta = clean_metric(parts[2]);
+    let status = parts[3].trim().to_ascii_lowercase();
+    let status = if status.is_empty() {
+        "downloading".to_string()
+    } else {
+        status
+    };
+
+    Some(ParsedProgress {
+        percent,
+        speed,
+        eta,
+        status,
+    })
+}
+
+pub fn quality_label_for_height(height: u32) -> String {
+    match height {
+        h if h >= 2160 => format!("{}p 4K", h),
+        1440 => "1440p QHD".to_string(),
+        1080 => "1080p Full HD".to_string(),
+        720 => "720p HD".to_string(),
+        480 => "480p SD".to_string(),
+        h => format!("{}p", h),
+    }
+}
+
+/// Parses raw JSON output from `yt-dlp --dump-single-json` into `MediaInfo`.
+pub fn parse_media_info_json(
+    json_str: &str,
+    platform: Platform,
+    fallback_url: &str,
+) -> Result<MediaInfo, String> {
+    let root: Value = serde_json::from_str(json_str)
+        .map_err(|e| format!("Failed to parse yt-dlp metadata JSON: {}", e))?;
+
+    let id = root
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    let title = root
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Untitled")
+        .to_string();
+
+    let uploader = root
+        .get("uploader")
+        .or_else(|| root.get("channel"))
+        .or_else(|| root.get("uploader_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown")
+        .to_string();
+
+    let duration_seconds = root.get("duration").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_f64().map(|f| f.max(0.0).round() as u64))
+    });
+
+    let thumbnail_url = root
+        .get("thumbnail")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .or_else(|| {
+            root.get("thumbnails")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.last())
+                .and_then(|t| t.get("url"))
+                .and_then(Value::as_str)
+                .map(String::from)
+        });
+
+    let webpage_url = root
+        .get("webpage_url")
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_url)
+        .to_string();
+
+    // Find best audio filesize estimate to add to video-only streams
+    let formats = root
+        .get("formats")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let best_audio_size: u64 = formats
+        .iter()
+        .filter(|f| {
+            let vcodec = f.get("vcodec").and_then(Value::as_str).unwrap_or("none");
+            let acodec = f.get("acodec").and_then(Value::as_str).unwrap_or("none");
+            vcodec == "none" && acodec != "none"
+        })
+        .filter_map(|f| {
+            f.get("filesize")
+                .or_else(|| f.get("filesize_approx"))
+                .and_then(Value::as_u64)
+        })
+        .max()
+        .unwrap_or(0);
+
+    // Deduplicate by height, keeping the largest estimated filesize per height
+    let mut by_height: BTreeMap<u32, Option<u64>> = BTreeMap::new();
+    for fmt in &formats {
+        let vcodec = fmt.get("vcodec").and_then(Value::as_str).unwrap_or("none");
+        if vcodec == "none" {
+            continue;
+        }
+        let Some(height) = fmt.get("height").and_then(Value::as_u64).map(|h| h as u32) else {
+            continue;
+        };
+        if height == 0 {
+            continue;
+        }
+
+        let acodec = fmt.get("acodec").and_then(Value::as_str).unwrap_or("none");
+        let raw_size = fmt
+            .get("filesize")
+            .or_else(|| fmt.get("filesize_approx"))
+            .and_then(Value::as_u64);
+
+        let est_size = raw_size.map(|sz| {
+            if acodec == "none" {
+                sz.saturating_add(best_audio_size)
+            } else {
+                sz
+            }
+        });
+
+        by_height
+            .entry(height)
+            .and_modify(|existing| match (*existing, est_size) {
+                (None, Some(new_sz)) => *existing = Some(new_sz),
+                (Some(old_sz), Some(new_sz)) if new_sz > old_sz => *existing = Some(new_sz),
+                _ => {}
+            })
+            .or_insert(est_size);
+    }
+
+    let video_qualities: Vec<VideoQualityOption> = by_height
+        .into_iter()
+        .rev()
+        .map(|(height, filesize_approx)| VideoQualityOption {
+            height,
+            label: quality_label_for_height(height),
+            filesize_approx,
+        })
+        .collect();
+
+    Ok(MediaInfo {
+        id,
+        title,
+        uploader,
+        duration_seconds,
+        thumbnail_url,
+        platform,
+        webpage_url,
+        video_qualities,
+    })
+}
+
+/// Fetches media metadata using `yt-dlp --dump-single-json`.
+pub async fn fetch_media_info(url: &str) -> Result<MediaInfo, String> {
+    let platform = detect_platform(url)?;
+    let ytdlp_path = resolve_ytdlp()
+        .ok_or_else(|| "yt-dlp binary not found. Please ensure yt-dlp is installed.".to_string())?;
+
+    let mut cmd = TokioCommand::new(&ytdlp_path);
+    cmd.args([
+        "--dump-single-json",
+        "--no-playlist",
+        "--no-warnings",
+        "--skip-download",
+        "--",
+        url.trim(),
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    apply_no_window_tokio(&mut cmd);
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Failed to execute yt-dlp: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "yt-dlp failed to fetch media info.".to_string()
+        } else {
+            stderr
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_media_info_json(&stdout, platform, url.trim())
+}
+
+/// Computes the value to pass to `yt-dlp`'s `--ffmpeg-location` flag.
+/// If the resolved binary has the standard name (`ffmpeg.exe` on Windows, `ffmpeg` on Unix),
+/// passes its parent directory so `yt-dlp` discovers both `ffmpeg` and `ffprobe`.
+/// Otherwise (e.g., dev sidecar `ffmpeg-x86_64-pc-windows-msvc.exe`), passes the full executable
+/// path directly so `yt-dlp` uses it.
+pub fn ffmpeg_location_from_path(ffmpeg_path: &Path) -> PathBuf {
+    let is_standard_name = ffmpeg_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|name| name.eq_ignore_ascii_case("ffmpeg.exe") || name == "ffmpeg")
+        .unwrap_or(false);
+
+    if is_standard_name {
+        if let Some(parent) = ffmpeg_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+
+    ffmpeg_path.to_path_buf()
+}
+
+/// Builds the CLI argument vector for `yt-dlp` given a `DownloadRequest`.
+pub fn build_download_args(req: &DownloadRequest, ffmpeg_location: Option<&Path>) -> Vec<String> {
+    let output_template = PathBuf::from(&req.output_dir)
+        .join("%(title).120B.%(ext)s")
+        .to_string_lossy()
+        .to_string();
+
+    let mut args = vec![
+        "--concurrent-fragments".to_string(),
+        "4".to_string(),
+        "--no-playlist".to_string(),
+        "--newline".to_string(),
+        "--no-warnings".to_string(),
+        "--progress-template".to_string(),
+        PROGRESS_TEMPLATE.to_string(),
+        "--print".to_string(),
+        "after_move:filepath".to_string(),
+        "-o".to_string(),
+        output_template,
+    ];
+
+    if let Some(location) = ffmpeg_location {
+        args.push("--ffmpeg-location".to_string());
+        args.push(location.to_string_lossy().to_string());
+    }
+
+    match req.format {
+        MediaFormat::Mp4 => {
+            let format_selector = match req.video_height {
+                Some(h) => format!(
+                    "bestvideo[height<={h}][vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/bestvideo[height<={h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+                ),
+                None => "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string(),
+            };
+            args.push("-f".to_string());
+            args.push(format_selector);
+            args.push("--merge-output-format".to_string());
+            args.push("mp4".to_string());
+        }
+        MediaFormat::Mp3 => {
+            let bitrate = req.audio_bitrate.unwrap_or(192);
+            args.push("-x".to_string());
+            args.push("--audio-format".to_string());
+            args.push("mp3".to_string());
+            args.push("--audio-quality".to_string());
+            args.push(format!("{}K", bitrate));
+            args.push("--embed-thumbnail".to_string());
+            args.push("--add-metadata".to_string());
+        }
+    }
+
+    args.push("--".to_string());
+    args.push(req.url.trim().to_string());
+
+    args
+}
+
+#[derive(Default)]
+pub struct DownloadManager {
+    active_pids: Arc<Mutex<HashMap<String, u32>>>,
+    cancelled_ids: Arc<Mutex<HashSet<String>>>,
+}
+
+impl DownloadManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn start_download(&self, app: AppHandle, req: DownloadRequest) -> Result<String, String> {
+        detect_platform(&req.url)?;
+
+        if req.output_dir.trim().is_empty() {
+            return Err("Output directory cannot be empty.".to_string());
+        }
+
+        let ytdlp_path = resolve_ytdlp().ok_or_else(|| {
+            "yt-dlp binary not found. Please ensure yt-dlp is installed.".to_string()
+        })?;
+        let ffmpeg_location = resolve_ffmpeg().map(|p| ffmpeg_location_from_path(&p));
+
+        let download_id = Uuid::new_v4().to_string();
+        let args = build_download_args(&req, ffmpeg_location.as_deref());
+
+        let _ = app.emit(
+            "download-progress",
+            DownloadProgressEvent {
+                download_id: download_id.clone(),
+                status: "starting".to_string(),
+                percent: 0.0,
+                speed: None,
+                eta: None,
+                file_path: None,
+                error: None,
+            },
+        );
+
+        let active_pids = Arc::clone(&self.active_pids);
+        let cancelled_ids = Arc::clone(&self.cancelled_ids);
+        let task_download_id = download_id.clone();
+
+        tauri::async_runtime::spawn(async move {
+            let mut cmd = TokioCommand::new(&ytdlp_path);
+            cmd.args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            apply_no_window_tokio(&mut cmd);
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = app.emit(
+                        "download-progress",
+                        DownloadProgressEvent {
+                            download_id: task_download_id,
+                            status: "error".to_string(),
+                            percent: 0.0,
+                            speed: None,
+                            eta: None,
+                            file_path: None,
+                            error: Some(format!("Failed to start yt-dlp: {}", e)),
+                        },
+                    );
+                    return;
+                }
+            };
+
+            if let Some(pid) = child.id() {
+                if let Ok(mut map) = active_pids.lock() {
+                    map.insert(task_download_id.clone(), pid);
+                }
+            }
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+
+            let stderr_handle = tauri::async_runtime::spawn(async move {
+                let mut err_lines = Vec::new();
+                if let Some(err) = stderr {
+                    let mut reader = BufReader::new(err).lines();
+                    while let Ok(Some(line)) = reader.next_line().await {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            err_lines.push(trimmed.to_string());
+                        }
+                    }
+                }
+                err_lines
+            });
+
+            let mut final_file_path: Option<String> = None;
+
+            if let Some(out) = stdout {
+                let mut reader = BufReader::new(out).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if let Some(progress) = parse_progress_line(&line) {
+                        let status = if progress.status == "finished" {
+                            "processing".to_string()
+                        } else {
+                            "downloading".to_string()
+                        };
+                        let percent = if status == "processing" {
+                            100.0
+                        } else {
+                            progress.percent
+                        };
+
+                        let _ = app.emit(
+                            "download-progress",
+                            DownloadProgressEvent {
+                                download_id: task_download_id.clone(),
+                                status,
+                                percent,
+                                speed: progress.speed,
+                                eta: progress.eta,
+                                file_path: None,
+                                error: None,
+                            },
+                        );
+                    } else {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() && !trimmed.starts_with('[') {
+                            final_file_path = Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+
+            let exit_status = child.wait().await;
+            let stderr_lines = stderr_handle.await.unwrap_or_default();
+
+            if let Ok(mut map) = active_pids.lock() {
+                map.remove(&task_download_id);
+            }
+
+            let was_cancelled = cancelled_ids
+                .lock()
+                .map(|mut set| set.remove(&task_download_id))
+                .unwrap_or(false);
+
+            if was_cancelled {
+                let _ = app.emit(
+                    "download-progress",
+                    DownloadProgressEvent {
+                        download_id: task_download_id,
+                        status: "cancelled".to_string(),
+                        percent: 0.0,
+                        speed: None,
+                        eta: None,
+                        file_path: None,
+                        error: None,
+                    },
+                );
+                return;
+            }
+
+            match exit_status {
+                Ok(status) if status.success() => {
+                    let _ = app.emit(
+                        "download-progress",
+                        DownloadProgressEvent {
+                            download_id: task_download_id,
+                            status: "completed".to_string(),
+                            percent: 100.0,
+                            speed: None,
+                            eta: None,
+                            file_path: final_file_path,
+                            error: None,
+                        },
+                    );
+                }
+                Ok(status) => {
+                    let err_msg = if stderr_lines.is_empty() {
+                        format!("yt-dlp exited with status {}", status)
+                    } else {
+                        stderr_lines.join("\n")
+                    };
+                    let _ = app.emit(
+                        "download-progress",
+                        DownloadProgressEvent {
+                            download_id: task_download_id,
+                            status: "error".to_string(),
+                            percent: 0.0,
+                            speed: None,
+                            eta: None,
+                            file_path: None,
+                            error: Some(err_msg),
+                        },
+                    );
+                }
+                Err(e) => {
+                    let _ = app.emit(
+                        "download-progress",
+                        DownloadProgressEvent {
+                            download_id: task_download_id,
+                            status: "error".to_string(),
+                            percent: 0.0,
+                            speed: None,
+                            eta: None,
+                            file_path: None,
+                            error: Some(format!("Failed while waiting for yt-dlp: {}", e)),
+                        },
+                    );
+                }
+            }
+        });
+
+        Ok(download_id)
+    }
+
+    pub fn cancel(&self, download_id: &str) -> Result<(), String> {
+        if let Ok(mut set) = self.cancelled_ids.lock() {
+            set.insert(download_id.to_string());
+        }
+
+        let pid_opt = self
+            .active_pids
+            .lock()
+            .map_err(|_| "Failed to lock active downloads map.".to_string())?
+            .get(download_id)
+            .copied();
+
+        if let Some(pid) = pid_opt {
+            #[cfg(windows)]
+            {
+                let mut cmd = StdCommand::new("taskkill");
+                cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+                apply_no_window_std(&mut cmd);
+                cmd.status()
+                    .map_err(|e| format!("Failed to cancel download process: {}", e))?;
+            }
+            #[cfg(not(windows))]
+            {
+                let mut cmd = StdCommand::new("kill");
+                cmd.args(["-9", &pid.to_string()]);
+                cmd.status()
+                    .map_err(|e| format!("Failed to cancel download process: {}", e))?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_standard_progress_line() {
+        let parsed = parse_progress_line("PROG| 45.2%| 3.45MiB/s|00:12|downloading").unwrap();
+        assert!((parsed.percent - 45.2).abs() < f64::EPSILON);
+        assert_eq!(parsed.speed.as_deref(), Some("3.45MiB/s"));
+        assert_eq!(parsed.eta.as_deref(), Some("00:12"));
+        assert_eq!(parsed.status, "downloading");
+    }
+
+    #[test]
+    fn parses_progress_line_with_na_values() {
+        let parsed = parse_progress_line("PROG|100.0%|NA|N/A|finished\r\n").unwrap();
+        assert!((parsed.percent - 100.0).abs() < f64::EPSILON);
+        assert_eq!(parsed.speed, None);
+        assert_eq!(parsed.eta, None);
+        assert_eq!(parsed.status, "finished");
+    }
+
+    #[test]
+    fn ignores_non_progress_lines() {
+        assert!(parse_progress_line("[download] Destination: video.mp4").is_none());
+        assert!(parse_progress_line("C:\\Users\\test\\Downloads\\video.mp4").is_none());
+        assert!(parse_progress_line("PROG|incomplete").is_none());
+    }
+
+    #[test]
+    fn builds_mp4_args_with_height_and_ffmpeg_dir() {
+        let req = DownloadRequest {
+            url: "https://www.youtube.com/watch?v=abc123".to_string(),
+            platform: Platform::Youtube,
+            format: MediaFormat::Mp4,
+            video_height: Some(1080),
+            audio_bitrate: None,
+            output_dir: "C:\\Downloads".to_string(),
+        };
+        let args = build_download_args(&req, Some(Path::new("C:\\ffmpeg\\bin")));
+
+        assert!(args.contains(&"--concurrent-fragments".to_string()));
+        assert!(args.contains(&"4".to_string()));
+        assert!(args.contains(&"--no-playlist".to_string()));
+        assert!(args.contains(&"--newline".to_string()));
+        assert!(args.contains(&"--no-warnings".to_string()));
+        assert!(args.contains(&"after_move:filepath".to_string()));
+        assert!(args.contains(&"--ffmpeg-location".to_string()));
+        assert!(args.contains(&"C:\\ffmpeg\\bin".to_string()));
+        assert!(args.contains(&"--merge-output-format".to_string()));
+        assert!(args.contains(&"mp4".to_string()));
+        assert!(args.contains(
+            &"bestvideo[height<=1080][vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best".to_string()
+        ));
+        assert_eq!(args.last().unwrap(), "https://www.youtube.com/watch?v=abc123");
+    }
+
+    #[test]
+    fn builds_mp4_args_without_height() {
+        let req = DownloadRequest {
+            url: "https://www.youtube.com/watch?v=abc123".to_string(),
+            platform: Platform::Youtube,
+            format: MediaFormat::Mp4,
+            video_height: None,
+            audio_bitrate: None,
+            output_dir: "C:\\Downloads".to_string(),
+        };
+        let args = build_download_args(&req, None);
+
+        assert!(args.contains(
+            &"bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string()
+        ));
+    }
+
+    #[test]
+    fn resolves_ffmpeg_location_for_installed_and_dev_sidecar() {
+        let installed = Path::new("C:\\Program Files\\MediaFetch\\ffmpeg.exe");
+        assert_eq!(
+            ffmpeg_location_from_path(installed),
+            PathBuf::from("C:\\Program Files\\MediaFetch")
+        );
+
+        let dev_sidecar =
+            Path::new("C:\\repo\\src-tauri\\binaries\\ffmpeg-x86_64-pc-windows-msvc.exe");
+        assert_eq!(
+            ffmpeg_location_from_path(dev_sidecar),
+            PathBuf::from("C:\\repo\\src-tauri\\binaries\\ffmpeg-x86_64-pc-windows-msvc.exe")
+        );
+    }
+
+    #[test]
+    fn builds_mp3_args_with_bitrate() {
+        let req = DownloadRequest {
+            url: "https://youtu.be/abc123".to_string(),
+            platform: Platform::Youtube,
+            format: MediaFormat::Mp3,
+            video_height: None,
+            audio_bitrate: Some(320),
+            output_dir: "C:\\Music".to_string(),
+        };
+        let args = build_download_args(&req, None);
+
+        assert!(args.contains(&"-x".to_string()));
+        assert!(args.contains(&"--audio-format".to_string()));
+        assert!(args.contains(&"mp3".to_string()));
+        assert!(args.contains(&"--audio-quality".to_string()));
+        assert!(args.contains(&"320K".to_string()));
+        assert!(args.contains(&"--embed-thumbnail".to_string()));
+        assert!(args.contains(&"--add-metadata".to_string()));
+        assert!(!args.contains(&"--ffmpeg-location".to_string()));
+    }
+
+    #[test]
+    fn parses_media_info_deduplicates_and_sorts_qualities() {
+        let sample = r#"{
+            "id": "abc123",
+            "title": "Sample Video",
+            "uploader": "Test Channel",
+            "duration": 125.6,
+            "thumbnail": "https://img.example.com/thumb.jpg",
+            "webpage_url": "https://www.youtube.com/watch?v=abc123",
+            "formats": [
+                {"vcodec": "none", "acodec": "mp4a", "filesize": 2000000},
+                {"vcodec": "avc1", "acodec": "none", "height": 720, "filesize": 10000000},
+                {"vcodec": "vp9", "acodec": "none", "height": 720, "filesize_approx": 12000000},
+                {"vcodec": "avc1", "acodec": "none", "height": 1080, "filesize": 25000000},
+                {"vcodec": "avc1", "acodec": "mp4a", "height": 360, "filesize": 5000000}
+            ]
+        }"#;
+
+        let info = parse_media_info_json(sample, Platform::Youtube, "https://youtu.be/abc123").unwrap();
+        assert_eq!(info.id, "abc123");
+        assert_eq!(info.title, "Sample Video");
+        assert_eq!(info.uploader, "Test Channel");
+        assert_eq!(info.duration_seconds, Some(126));
+        assert_eq!(info.video_qualities.len(), 3);
+        assert_eq!(info.video_qualities[0].height, 1080);
+        assert_eq!(info.video_qualities[0].label, "1080p Full HD");
+        assert_eq!(info.video_qualities[0].filesize_approx, Some(27_000_000));
+        assert_eq!(info.video_qualities[1].height, 720);
+        assert_eq!(info.video_qualities[1].label, "720p HD");
+        assert_eq!(info.video_qualities[1].filesize_approx, Some(14_000_000));
+        assert_eq!(info.video_qualities[2].height, 360);
+        assert_eq!(info.video_qualities[2].filesize_approx, Some(5_000_000));
+    }
+}
