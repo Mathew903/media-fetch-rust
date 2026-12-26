@@ -79,15 +79,26 @@ pub fn parse_progress_line(line: &str) -> Option<ParsedProgress> {
 }
 
 /// Parses a printed filepath marker emitted by yt-dlp:
-/// `MEDIAFETCH_FILE:<path>`
+/// `MEDIAFETCH_FILE:<path>` or JSON-encoded `MEDIAFETCH_FILE:"<escaped-path>"`
 pub fn parse_mediafetch_file_line(line: &str) -> Option<String> {
     let trimmed = line.trim();
     let rest = trimmed.strip_prefix(MEDIAFETCH_FILE_PREFIX)?.trim();
     if rest.is_empty() || rest.eq_ignore_ascii_case("na") || rest.eq_ignore_ascii_case("none") {
-        None
-    } else {
-        Some(rest.to_string())
+        return None;
     }
+    if rest.starts_with('"') && rest.ends_with('"') {
+        if let Ok(decoded) = serde_json::from_str::<String>(rest) {
+            let decoded_trimmed = decoded.trim();
+            if decoded_trimmed.is_empty()
+                || decoded_trimmed.eq_ignore_ascii_case("na")
+                || decoded_trimmed.eq_ignore_ascii_case("none")
+            {
+                return None;
+            }
+            return Some(decoded_trimmed.to_string());
+        }
+    }
+    Some(rest.to_string())
 }
 
 pub fn quality_label_for_height(height: u32) -> String {
@@ -287,9 +298,11 @@ pub async fn fetch_media_info(
     let is_social_image_candidate = matches!(platform, Platform::Facebook | Platform::Instagram)
         && (lower_url.contains("/photo") || lower_url.contains("/p/"));
 
+    let mut prior_image_err: Option<String> = None;
     if platform == Platform::Facebook && lower_url.contains("/photo") {
-        if let Ok(img_info) = images::fetch_image_post_info(trimmed_url, platform, cookies).await {
-            return Ok(img_info);
+        match images::fetch_image_post_info(trimmed_url, platform, cookies).await {
+            Ok(img_info) => return Ok(img_info),
+            Err(err) => prior_image_err = Some(err),
         }
     }
 
@@ -309,6 +322,8 @@ pub async fn fetch_media_info(
 
     let mut cmd = TokioCommand::new(&ytdlp_path);
     cmd.env("PYTHONUTF8", "1")
+        .env("PYTHONUNBUFFERED", "1")
+        .env("PYTHONIOENCODING", "utf-8:replace")
         .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -322,10 +337,15 @@ pub async fn fetch_media_info(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         if matches!(platform, Platform::Facebook | Platform::Instagram) {
-            if let Ok(img_info) =
-                images::fetch_image_post_info(trimmed_url, platform, cookies).await
-            {
-                return Ok(img_info);
+            if let Some(img_err) = prior_image_err {
+                return Err(img_err);
+            }
+            match images::fetch_image_post_info(trimmed_url, platform, cookies).await {
+                Ok(img_info) => return Ok(img_info),
+                Err(img_err) if is_social_image_candidate => {
+                    return Err(img_err);
+                }
+                Err(_) => {}
             }
         }
         return Err(if stderr.is_empty() {
@@ -377,7 +397,7 @@ pub fn build_download_args(
     deno_path: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     let output_template = PathBuf::from(&req.output_dir)
-        .join("%(title).120B.%(ext)s")
+        .join("%(title).80s.%(ext)s")
         .to_string_lossy()
         .to_string();
 
@@ -388,12 +408,15 @@ pub fn build_download_args(
         "--progress".to_string(),
         "--newline".to_string(),
         "--no-warnings".to_string(),
+        "--windows-filenames".to_string(),
+        "--trim-filenames".to_string(),
+        "120".to_string(),
         "--progress-template".to_string(),
         PROGRESS_TEMPLATE.to_string(),
         "--print".to_string(),
-        "before_dl:MEDIAFETCH_FILE:%(filename)s".to_string(),
+        "before_dl:MEDIAFETCH_FILE:%(filename)j".to_string(),
         "--print".to_string(),
-        "after_move:MEDIAFETCH_FILE:%(filepath)s".to_string(),
+        "after_move:MEDIAFETCH_FILE:%(filepath)j".to_string(),
         "-o".to_string(),
         output_template,
     ];
@@ -512,6 +535,7 @@ impl DownloadManager {
             let mut cmd = TokioCommand::new(&ytdlp_path);
             cmd.env("PYTHONUTF8", "1")
                 .env("PYTHONUNBUFFERED", "1")
+                .env("PYTHONIOENCODING", "utf-8:replace")
                 .args(&args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -550,8 +574,14 @@ impl DownloadManager {
             let stderr_handle = tauri::async_runtime::spawn(async move {
                 let mut err_lines = Vec::new();
                 if let Some(err) = stderr {
-                    let mut reader = BufReader::new(err).lines();
-                    while let Ok(Some(line)) = reader.next_line().await {
+                    let mut reader = BufReader::new(err);
+                    let mut buf = Vec::new();
+                    while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        buf.clear();
                         if let Some(progress) = parse_progress_line(&line) {
                             let status = if progress.status == "finished" {
                                 "processing".to_string()
@@ -590,8 +620,14 @@ impl DownloadManager {
             let mut final_file_path: Option<String> = None;
 
             if let Some(out) = stdout {
-                let mut reader = BufReader::new(out).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                let mut reader = BufReader::new(out);
+                let mut buf = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    buf.clear();
                     if let Some(progress) = parse_progress_line(&line) {
                         let status = if progress.status == "finished" {
                             "processing".to_string()
@@ -773,7 +809,15 @@ mod tests {
             parse_mediafetch_file_line("MEDIAFETCH_FILE:C:\\Downloads\\video.mp4\r\n").as_deref(),
             Some("C:\\Downloads\\video.mp4")
         );
+        assert_eq!(
+            parse_mediafetch_file_line(
+                "MEDIAFETCH_FILE:\"C:\\\\Downloads\\\\\\u00a1Hola! \\uff5c video.mp4\"\r\n"
+            )
+            .as_deref(),
+            Some("C:\\Downloads\\¡Hola! ｜ video.mp4")
+        );
         assert!(parse_mediafetch_file_line("MEDIAFETCH_FILE:NA").is_none());
+        assert!(parse_mediafetch_file_line("MEDIAFETCH_FILE:\"NA\"").is_none());
         assert!(parse_mediafetch_file_line("MEDIAFETCH_FILE:   ").is_none());
         assert!(parse_mediafetch_file_line("PROG|50.0%|2.0MiB/s|00:05|downloading").is_none());
     }
@@ -805,8 +849,19 @@ mod tests {
         assert!(args.contains(&"--progress".to_string()));
         assert!(args.contains(&"--newline".to_string()));
         assert!(args.contains(&"--no-warnings".to_string()));
-        assert!(args.contains(&"before_dl:MEDIAFETCH_FILE:%(filename)s".to_string()));
-        assert!(args.contains(&"after_move:MEDIAFETCH_FILE:%(filepath)s".to_string()));
+        assert!(args.contains(&"--windows-filenames".to_string()));
+        let trim_idx = args
+            .iter()
+            .position(|a| a == "--trim-filenames")
+            .expect("expected --trim-filenames flag");
+        assert_eq!(args[trim_idx + 1], "120");
+        let out_idx = args
+            .iter()
+            .position(|a| a == "-o")
+            .expect("expected -o flag");
+        assert!(args[out_idx + 1].ends_with("%(title).80s.%(ext)s"));
+        assert!(args.contains(&"before_dl:MEDIAFETCH_FILE:%(filename)j".to_string()));
+        assert!(args.contains(&"after_move:MEDIAFETCH_FILE:%(filepath)j".to_string()));
         assert!(args.contains(&"--ffmpeg-location".to_string()));
         assert!(args.contains(&"C:\\ffmpeg\\bin".to_string()));
         let js_idx = args

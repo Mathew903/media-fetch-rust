@@ -1,6 +1,6 @@
 [package]
 name = "mediafetch"
-version = "0.3.0"
+version = "0.3.1"
 description = "MediaFetch - Desktop media downloader powered by yt-dlp and FFmpeg"
 authors = ["MediaFetch"]
 edition = "2021"

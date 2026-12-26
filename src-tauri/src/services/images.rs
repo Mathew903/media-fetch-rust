@@ -16,6 +16,8 @@ use crate::domain::media::{
 use crate::services::binaries::{apply_no_window_tokio, resolve_ffmpeg};
 
 const DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const CRAWLER_USER_AGENT: &str =
+    "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)";
 
 fn decode_html_and_json_escapes(raw: &str) -> String {
     let mut s = raw.to_string();
@@ -50,6 +52,10 @@ fn decode_html_and_json_escapes(raw: &str) -> String {
         ("&#x2f;", "/"),
         ("&#x3D;", "="),
         ("&#x3d;", "="),
+        ("&#064;", "@"),
+        ("&#64;", "@"),
+        ("&#x2022;", "•"),
+        ("&bull;", "•"),
         ("&nbsp;", " "),
     ];
     for (from, to) in html_replacements {
@@ -243,17 +249,121 @@ fn infer_author(html: &str, title: &str, platform: Platform) -> String {
     default_author_for_platform(platform).to_string()
 }
 
+fn is_non_post_image_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("/t1.30497-1/")
+        || lower.contains("s50x50")
+        || lower.contains("p50x50")
+        || lower.contains("c0.0.50")
+        || lower.contains("emoji.php")
+        || lower.contains("/rsrc.php")
+        || lower.contains("static.xx.fbcdn.net")
+}
+
+fn has_image_extension(url: &str) -> bool {
+    let path_part = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    path_part.ends_with(".jpg")
+        || path_part.ends_with(".jpeg")
+        || path_part.ends_with(".png")
+        || path_part.ends_with(".webp")
+}
+
+fn score_scontent_candidate(url: &str) -> i32 {
+    let lower = url.to_ascii_lowercase();
+    let mut score = 0;
+
+    if lower.contains("/t39.") || lower.contains("/t51.") || lower.contains("/t45.") {
+        score += 30;
+    }
+    if lower.contains("dst-jpg") {
+        score += 20;
+    }
+    if lower.contains("2048") {
+        score += 25;
+    } else if lower.contains("1440") {
+        score += 22;
+    } else if lower.contains("1280") {
+        score += 20;
+    } else if lower.contains("1080") {
+        score += 18;
+    } else if lower.contains("960") {
+        score += 15;
+    } else if lower.contains("720") {
+        score += 12;
+    }
+
+    let small_markers = [
+        "s32x32", "p32x32", "s40x40", "p40x40", "s60x60", "p60x60", "s75x75", "p75x75",
+        "s100x100", "p100x100", "s160x160", "p160x160", "s200x200", "p200x200",
+    ];
+    if small_markers.iter().any(|m| lower.contains(m)) {
+        score -= 50;
+    }
+
+    if lower.contains("safe_image.php") {
+        score -= 20;
+    }
+
+    score
+}
+
+/// Scans HTML for Facebook/Instagram `https://scontent...` image URLs, filtering out
+/// default silhouette avatars/icons and preferring full-size photo URLs.
+fn find_facebook_scontent_image_url(html: &str) -> Option<String> {
+    let normalized = decode_html_and_json_escapes(html);
+    let needle = "https://scontent";
+    let mut offset = 0;
+    let mut best: Option<(i32, String)> = None;
+
+    while let Some(rel_pos) = normalized[offset..].find(needle) {
+        let start = offset + rel_pos;
+        let rest = &normalized[start..];
+        let end = rest
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '<' | '>' | '\\' | ')' | ']' | '}')
+            })
+            .unwrap_or(rest.len());
+
+        let candidate = &rest[..end];
+        offset = start + end.max(needle.len());
+
+        if !has_image_extension(candidate) || is_non_post_image_url(candidate) {
+            continue;
+        }
+
+        let score = score_scontent_candidate(candidate);
+        match &best {
+            Some((best_score, _)) if score <= *best_score => {}
+            _ => best = Some((score, candidate.to_string())),
+        }
+    }
+
+    best.map(|(_, url)| url)
+}
+
 /// Pure HTML/meta parser for Facebook & Instagram image posts.
 ///
-/// Extracts `og:image` / `twitter:image` / `"display_url"`, `og:title`, and author metadata.
+/// Extracts `og:image` / `twitter:image` / `"display_url"` / Facebook `scontent` fallback,
+/// `og:title`, and author metadata.
 pub fn extract_image_metadata_from_html(
     html: &str,
     platform: Platform,
     url: &str,
 ) -> Result<MediaInfo, String> {
     let image_url = find_meta_content(html, &["og:image", "twitter:image", "og:image:secure_url"])
-        .or_else(|| find_json_string_field(html, "display_url"))
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .filter(|u| (u.starts_with("http://") || u.starts_with("https://")) && !is_non_post_image_url(u))
+        .or_else(|| {
+            find_json_string_field(html, "display_url")
+                .filter(|u| (u.starts_with("http://") || u.starts_with("https://")) && !is_non_post_image_url(u))
+        })
+        .or_else(|| {
+            if platform == Platform::Facebook {
+                find_facebook_scontent_image_url(html)
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| {
             "No image URL could be extracted from the page metadata (post may be private or require login)."
                 .to_string()
@@ -460,11 +570,44 @@ pub async fn fetch_image_post_info(
     let client = build_http_client()?;
     let trimmed_url = url.trim();
 
+    // Instagram serves an empty JS-only SPA shell to desktop Chrome UA, but returns
+    // full og:image and og:title metadata to the Facebook external crawler UA.
+    if platform == Platform::Instagram {
+        let crawler_resp = client
+            .get(trimmed_url)
+            .header(USER_AGENT, CRAWLER_USER_AGENT)
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .send()
+            .await;
+
+        if let Ok(resp) = crawler_resp {
+            if resp.status().is_success() {
+                if let Ok(html) = resp.text().await {
+                    if let Ok(info) =
+                        extract_image_metadata_from_html(&html, platform, trimmed_url)
+                    {
+                        return Ok(info);
+                    }
+                }
+            }
+        }
+    }
+
     let mut req_builder = client
         .get(trimmed_url)
         .header(USER_AGENT, DESKTOP_USER_AGENT)
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .header("Accept-Language", "en-US,en;q=0.9,es;q=0.8");
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header("Accept-Language", "en-US,en;q=0.9,es;q=0.8")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Dest", "document")
+        .header("Sec-Fetch-Site", "none");
 
     if let Some(cookie_header) = cookie_header_from_source(cookies, trimmed_url) {
         req_builder = req_builder.header(COOKIE, cookie_header);
@@ -911,6 +1054,85 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("No image URL"));
+    }
+
+    #[test]
+    fn extracts_facebook_scontent_photo_and_skips_avatars_and_small_thumbnails() {
+        let html = r#"
+            <html>
+              <head><title>Foto publicada en Facebook</title></head>
+              <body>
+                <script>
+                  var avatar = "https:\/\/scontent.feze1-1.fna.fbcdn.net\/v\/t1.30497-1\/453178253_471506465671661_2781666950760530985_n.png?stp=dst-png_s50x50&amp;oe=6789ABCD";
+                  var thumb = "https:\/\/scontent.feze1-1.fna.fbcdn.net\/v\/t39.30808-6\/small.jpg?stp=dst-jpg_p100x100&amp;oe=6789ABCD";
+                  var fullPhoto = "https:\/\/scontent.feze1-1.fna.fbcdn.net\/v\/t39.30808-6\/480123456_122227938254361425_n.jpg?stp=dst-jpg_s1080x1080&amp;ccb=1-7&amp;oe=6789ABCD";
+                </script>
+              </body>
+            </html>
+        "#;
+
+        let info = extract_image_metadata_from_html(
+            html,
+            Platform::Facebook,
+            "https://www.facebook.com/photo/?fbid=122227938254361425",
+        )
+        .unwrap();
+
+        assert_eq!(info.media_kind, "image");
+        assert_eq!(info.platform, Platform::Facebook);
+        assert_eq!(
+            info.image_url.as_deref(),
+            Some("https://scontent.feze1-1.fna.fbcdn.net/v/t39.30808-6/480123456_122227938254361425_n.jpg?stp=dst-jpg_s1080x1080&ccb=1-7&oe=6789ABCD")
+        );
+        assert_eq!(info.title, "Foto publicada en Facebook");
+    }
+
+    #[test]
+    fn skips_facebook_default_silhouette_avatar_when_only_avatar_present() {
+        let html = r#"
+            <html>
+              <head><title>Facebook</title></head>
+              <body>
+                <img src="https://scontent.feze1-1.fna.fbcdn.net/v/t1.30497-1/default_avatar.png?stp=dst-png_s50x50" />
+                <img src="https://static.xx.fbcdn.net/rsrc.php/v3/y1/r/icon.png" />
+              </body>
+            </html>
+        "#;
+
+        let err = extract_image_metadata_from_html(
+            html,
+            Platform::Facebook,
+            "https://www.facebook.com/photo/?fbid=999",
+        )
+        .unwrap_err();
+        assert!(err.contains("No image URL"));
+    }
+
+    #[test]
+    fn extracts_instagram_crawler_og_image_with_html_entities_and_caption() {
+        let html = r#"
+            <html>
+              <head>
+                <meta property="og:title" content="Creador (@creador_ok) on Instagram: &quot;Hermosa foto&quot;" />
+                <meta property="og:image" content="https://scontent.cdninstagram.com/v/t51.29350-15/484000000_n.jpg?stp=dst-jpg_e35_s1080x1080&amp;_nc_cat=101&amp;oe=6789ABCD" />
+              </head>
+            </html>
+        "#;
+
+        let info = extract_image_metadata_from_html(
+            html,
+            Platform::Instagram,
+            "https://www.instagram.com/p/DhDqoxokRqq/?img_index=1",
+        )
+        .unwrap();
+
+        assert_eq!(info.media_kind, "image");
+        assert_eq!(info.platform, Platform::Instagram);
+        assert_eq!(
+            info.image_url.as_deref(),
+            Some("https://scontent.cdninstagram.com/v/t51.29350-15/484000000_n.jpg?stp=dst-jpg_e35_s1080x1080&_nc_cat=101&oe=6789ABCD")
+        );
+        assert_eq!(info.uploader, "@creador_ok");
     }
 
     #[test]
