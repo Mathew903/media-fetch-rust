@@ -14,7 +14,7 @@ use crate::domain::media::{
     MediaFormat, MediaInfo, Platform, VideoQualityOption,
 };
 use crate::services::binaries::{
-    apply_no_window_std, apply_no_window_tokio, resolve_ffmpeg, resolve_ytdlp,
+    apply_no_window_std, apply_no_window_tokio, resolve_deno, resolve_ffmpeg, resolve_ytdlp,
 };
 
 const PROGRESS_TEMPLATE: &str =
@@ -165,6 +165,14 @@ pub fn parse_media_info_json(
     // Deduplicate by height, keeping the largest estimated filesize per height
     let mut by_height: BTreeMap<u32, Option<u64>> = BTreeMap::new();
     for fmt in &formats {
+        let ext = fmt.get("ext").and_then(Value::as_str).unwrap_or_default();
+        let protocol = fmt
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if ext.eq_ignore_ascii_case("mhtml") || protocol.eq_ignore_ascii_case("mhtml") {
+            continue;
+        }
         let vcodec = fmt.get("vcodec").and_then(Value::as_str).unwrap_or("none");
         if vcodec == "none" {
             continue;
@@ -222,6 +230,13 @@ pub fn parse_media_info_json(
     })
 }
 
+pub fn append_js_runtime_args(args: &mut Vec<String>, deno_path: Option<&Path>) {
+    if let Some(path) = deno_path {
+        args.push("--js-runtimes".to_string());
+        args.push(format!("deno:{}", path.to_string_lossy()));
+    }
+}
+
 pub fn append_cookie_args(
     args: &mut Vec<String>,
     cookies: Option<&CookieSource>,
@@ -259,6 +274,7 @@ pub async fn fetch_media_info(
         "--no-warnings".to_string(),
         "--skip-download".to_string(),
     ];
+    append_js_runtime_args(&mut args, resolve_deno().as_deref());
     append_cookie_args(&mut args, cookies)?;
     args.push("--".to_string());
     args.push(url.trim().to_string());
@@ -315,6 +331,7 @@ pub fn ffmpeg_location_from_path(ffmpeg_path: &Path) -> PathBuf {
 pub fn build_download_args(
     req: &DownloadRequest,
     ffmpeg_location: Option<&Path>,
+    deno_path: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     let output_template = PathBuf::from(&req.output_dir)
         .join("%(title).120B.%(ext)s")
@@ -340,6 +357,7 @@ pub fn build_download_args(
         args.push(location.to_string_lossy().to_string());
     }
 
+    append_js_runtime_args(&mut args, deno_path);
     append_cookie_args(&mut args, req.cookies.as_ref())?;
 
     match req.format {
@@ -395,9 +413,10 @@ impl DownloadManager {
             "yt-dlp binary not found. Please ensure yt-dlp is installed.".to_string()
         })?;
         let ffmpeg_location = resolve_ffmpeg().map(|p| ffmpeg_location_from_path(&p));
+        let deno_path = resolve_deno();
 
         let download_id = Uuid::new_v4().to_string();
-        let args = build_download_args(&req, ffmpeg_location.as_deref())?;
+        let args = build_download_args(&req, ffmpeg_location.as_deref(), deno_path.as_deref())?;
 
         let _ = app.emit(
             "download-progress",
@@ -660,7 +679,12 @@ mod tests {
             output_dir: "C:\\Downloads".to_string(),
             cookies: None,
         };
-        let args = build_download_args(&req, Some(Path::new("C:\\ffmpeg\\bin"))).unwrap();
+        let args = build_download_args(
+            &req,
+            Some(Path::new("C:\\ffmpeg\\bin")),
+            Some(Path::new("C:\\Program Files\\MediaFetch\\deno.exe")),
+        )
+        .unwrap();
 
         assert!(args.contains(&"--concurrent-fragments".to_string()));
         assert!(args.contains(&"4".to_string()));
@@ -670,6 +694,11 @@ mod tests {
         assert!(args.contains(&"after_move:filepath".to_string()));
         assert!(args.contains(&"--ffmpeg-location".to_string()));
         assert!(args.contains(&"C:\\ffmpeg\\bin".to_string()));
+        let js_idx = args
+            .iter()
+            .position(|a| a == "--js-runtimes")
+            .expect("expected --js-runtimes flag");
+        assert_eq!(args[js_idx + 1], "deno:C:\\Program Files\\MediaFetch\\deno.exe");
         assert!(args.contains(&"--merge-output-format".to_string()));
         assert!(args.contains(&"mp4".to_string()));
         assert!(args.contains(
@@ -689,8 +718,9 @@ mod tests {
             output_dir: "C:\\Downloads".to_string(),
             cookies: None,
         };
-        let args = build_download_args(&req, None).unwrap();
+        let args = build_download_args(&req, None, None).unwrap();
 
+        assert!(!args.contains(&"--js-runtimes".to_string()));
         assert!(args.contains(
             &"bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string()
         ));
@@ -723,7 +753,7 @@ mod tests {
             output_dir: "C:\\Music".to_string(),
             cookies: None,
         };
-        let args = build_download_args(&req, None).unwrap();
+        let args = build_download_args(&req, None, None).unwrap();
 
         assert!(args.contains(&"-x".to_string()));
         assert!(args.contains(&"--audio-format".to_string()));
@@ -749,7 +779,7 @@ mod tests {
             }),
         };
 
-        let browser_args = build_download_args(&base_req, None).unwrap();
+        let browser_args = build_download_args(&base_req, None, None).unwrap();
         let idx = browser_args
             .iter()
             .position(|a| a == "--cookies-from-browser")
@@ -762,7 +792,7 @@ mod tests {
             }),
             ..base_req.clone()
         };
-        let file_args = build_download_args(&file_req, None).unwrap();
+        let file_args = build_download_args(&file_req, None, None).unwrap();
         let idx = file_args
             .iter()
             .position(|a| a == "--cookies")
@@ -775,7 +805,7 @@ mod tests {
             }),
             ..base_req.clone()
         };
-        let empty_file_args = build_download_args(&empty_file_req, None).unwrap();
+        let empty_file_args = build_download_args(&empty_file_req, None, None).unwrap();
         assert!(!empty_file_args.contains(&"--cookies".to_string()));
         assert!(!empty_file_args.contains(&"--cookies-from-browser".to_string()));
 
@@ -785,7 +815,7 @@ mod tests {
             }),
             ..base_req
         };
-        assert!(build_download_args(&invalid_browser_req, None).is_err());
+        assert!(build_download_args(&invalid_browser_req, None, None).is_err());
     }
 
     #[test]
@@ -820,5 +850,38 @@ mod tests {
         assert_eq!(info.video_qualities[1].filesize_approx, Some(14_000_000));
         assert_eq!(info.video_qualities[2].height, 360);
         assert_eq!(info.video_qualities[2].filesize_approx, Some(5_000_000));
+    }
+
+    #[test]
+    fn appends_js_runtime_args_when_deno_present() {
+        let mut args = vec!["--dump-single-json".to_string()];
+        append_js_runtime_args(&mut args, Some(Path::new("C:\\bin\\deno.exe")));
+        assert_eq!(
+            args,
+            vec!["--dump-single-json", "--js-runtimes", "deno:C:\\bin\\deno.exe"]
+        );
+
+        let mut empty_args = vec!["--dump-single-json".to_string()];
+        append_js_runtime_args(&mut empty_args, None);
+        assert_eq!(empty_args, vec!["--dump-single-json"]);
+    }
+
+    #[test]
+    fn parses_media_info_ignores_mhtml_storyboards() {
+        let sample = r#"{
+            "id": "sb123",
+            "title": "Storyboard Test",
+            "uploader": "Channel",
+            "formats": [
+                {"ext": "mhtml", "protocol": "mhtml", "vcodec": "images", "acodec": "none", "height": 45},
+                {"ext": "mhtml", "protocol": "https", "vcodec": "images", "acodec": "none", "height": 90},
+                {"ext": "jpg", "protocol": "mhtml", "vcodec": "images", "acodec": "none", "height": 180},
+                {"ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "filesize": 8000000}
+            ]
+        }"#;
+
+        let info = parse_media_info_json(sample, Platform::Youtube, "https://youtu.be/sb123").unwrap();
+        assert_eq!(info.video_qualities.len(), 1);
+        assert_eq!(info.video_qualities[0].height, 720);
     }
 }

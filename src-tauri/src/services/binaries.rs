@@ -145,6 +145,48 @@ pub fn resolve_ffmpeg() -> Option<PathBuf> {
     find_in_path(plain_name)
 }
 
+/// Resolves `deno` binary path in priority order:
+/// 1. Sidecar next to the running executable (`deno.exe` / `deno-x86_64-pc-windows-msvc.exe`)
+/// 2. Development sidecar at `CARGO_MANIFEST_DIR/binaries/deno-x86_64-pc-windows-msvc.exe`
+/// 3. Relative workspace sidecar (`src-tauri/binaries/...` or `binaries/...`)
+/// 4. System `PATH` (`deno.exe`)
+pub fn resolve_deno() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let (plain_name, triple_name) = ("deno.exe", "deno-x86_64-pc-windows-msvc.exe");
+    #[cfg(not(windows))]
+    let (plain_name, triple_name) = ("deno", "deno");
+
+    if let Some(dir) = exe_dir() {
+        for name in [plain_name, triple_name] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let manifest_sidecar = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("binaries")
+        .join(triple_name);
+    if manifest_sidecar.is_file() {
+        return Some(manifest_sidecar);
+    }
+
+    if let Ok(cwd) = env::current_dir() {
+        for rel in [
+            Path::new("src-tauri").join("binaries").join(triple_name),
+            Path::new("binaries").join(triple_name),
+        ] {
+            let candidate = cwd.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    find_in_path(plain_name)
+}
+
 /// Checks availability and version of `yt-dlp` and availability of `ffmpeg`.
 pub fn check_dependencies() -> DependencyStatus {
     let (ytdlp_found, ytdlp_version) = match resolve_ytdlp() {

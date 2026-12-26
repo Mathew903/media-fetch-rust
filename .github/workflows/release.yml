@@ -38,7 +38,7 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Download sidecar binaries (yt-dlp, ffmpeg, ffprobe)
+      - name: Download sidecar binaries (yt-dlp, ffmpeg, ffprobe, deno)
         shell: pwsh
         run: |
           $binDir = "src-tauri/binaries"
@@ -64,6 +64,20 @@ jobs:
 
           Copy-Item -Path $ffmpegExe.FullName -Destination "$binDir/ffmpeg-x86_64-pc-windows-msvc.exe" -Force
           Copy-Item -Path $ffprobeExe.FullName -Destination "$binDir/ffprobe-x86_64-pc-windows-msvc.exe" -Force
+
+          # Download Deno JS runtime for yt-dlp
+          $denoZip = "$env:TEMP/deno-x86_64-pc-windows-msvc.zip"
+          $denoExtract = "$env:TEMP/deno-extract"
+          Invoke-WebRequest -Uri "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" `
+            -OutFile $denoZip
+          Expand-Archive -Path $denoZip -DestinationPath $denoExtract -Force
+
+          $denoExe = Get-ChildItem -Path $denoExtract -Recurse -Filter "deno.exe" | Select-Object -First 1
+          if (-not $denoExe) {
+            throw "Could not find deno.exe in downloaded archive."
+          }
+
+          Copy-Item -Path $denoExe.FullName -Destination "$binDir/deno-x86_64-pc-windows-msvc.exe" -Force
 
           Get-ChildItem -Path $binDir
 
