@@ -561,6 +561,67 @@ fn build_http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Failed to initialize HTTP client: {}", e))
 }
 
+/// Extracts the Instagram shortcode from `/p/<shortcode>/...` or `/reel/<shortcode>/...` URLs.
+pub fn extract_instagram_shortcode(url: &str) -> Option<String> {
+    let parsed = Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let is_instagram =
+        host == "instagram.com" || host.ends_with(".instagram.com") || host == "instagr.am";
+    if !is_instagram {
+        return None;
+    }
+
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    for window in segments.windows(2) {
+        if matches!(window[0], "p" | "reel") {
+            let code = window[1].trim();
+            if !code.is_empty() {
+                return Some(code.to_string());
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolves the full uncropped high-resolution image URL for an Instagram post by following
+/// `https://www.instagram.com/p/{shortcode}/media/?size=l` to its redirected CDN URL.
+async fn resolve_instagram_full_image_url(
+    client: &reqwest::Client,
+    post_url: &str,
+    cookie_header: Option<&str>,
+) -> Option<String> {
+    let shortcode = extract_instagram_shortcode(post_url)?;
+    let media_url = format!("https://www.instagram.com/p/{}/media/?size=l", shortcode);
+
+    let mut req = client
+        .get(&media_url)
+        .header(USER_AGENT, DESKTOP_USER_AGENT)
+        .header("Accept", "image/*,*/*;q=0.8");
+
+    if let Some(cookie) = cookie_header {
+        req = req.header(COOKIE, cookie);
+    }
+
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let is_image = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.trim().to_ascii_lowercase().starts_with("image/"))
+        .unwrap_or(false);
+
+    if !is_image {
+        return None;
+    }
+
+    Some(resp.url().to_string())
+}
+
 /// Fetches a Facebook or Instagram post page and extracts image metadata.
 pub async fn fetch_image_post_info(
     url: &str,
@@ -572,28 +633,59 @@ pub async fn fetch_image_post_info(
 
     // Instagram serves an empty JS-only SPA shell to desktop Chrome UA, but returns
     // full og:image and og:title metadata to the Facebook external crawler UA.
+    // However, og:image is often a cropped 640x640 square, so we also resolve the
+    // full uncropped image via `/p/{shortcode}/media/?size=l`.
     if platform == Platform::Instagram {
-        let crawler_resp = client
-            .get(trimmed_url)
-            .header(USER_AGENT, CRAWLER_USER_AGENT)
-            .header(
-                "Accept",
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .send()
-            .await;
+        let ig_cookie_header = cookie_header_from_source(cookies, trimmed_url);
 
-        if let Ok(resp) = crawler_resp {
-            if resp.status().is_success() {
-                if let Ok(html) = resp.text().await {
-                    if let Ok(info) =
-                        extract_image_metadata_from_html(&html, platform, trimmed_url)
-                    {
-                        return Ok(info);
-                    }
-                }
+        let crawler_fut = async {
+            let resp = client
+                .get(trimmed_url)
+                .header(USER_AGENT, CRAWLER_USER_AGENT)
+                .header(
+                    "Accept",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .send()
+                .await
+                .ok()?;
+
+            if !resp.status().is_success() {
+                return None;
             }
+            let html = resp.text().await.ok()?;
+            extract_image_metadata_from_html(&html, platform, trimmed_url).ok()
+        };
+
+        let full_url_fut =
+            resolve_instagram_full_image_url(&client, trimmed_url, ig_cookie_header.as_deref());
+
+        let (crawler_info, full_image_url) = tokio::join!(crawler_fut, full_url_fut);
+
+        if let Some(mut info) = crawler_info {
+            if let Some(full_url) = full_image_url {
+                info.image_url = Some(full_url.clone());
+                info.thumbnail_url = Some(full_url);
+            }
+            return Ok(info);
+        }
+
+        if let Some(full_url) = full_image_url {
+            let id =
+                extract_instagram_shortcode(trimmed_url).unwrap_or_else(|| "image".to_string());
+            return Ok(MediaInfo {
+                id,
+                title: default_title_for_platform(Platform::Instagram).to_string(),
+                uploader: default_author_for_platform(Platform::Instagram).to_string(),
+                duration_seconds: None,
+                thumbnail_url: Some(full_url.clone()),
+                platform: Platform::Instagram,
+                webpage_url: trimmed_url.to_string(),
+                video_qualities: Vec::new(),
+                media_kind: "image".to_string(),
+                image_url: Some(full_url),
+            });
         }
     }
 
@@ -961,6 +1053,38 @@ pub async fn download_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_instagram_shortcode_from_post_and_reel_urls() {
+        assert_eq!(
+            extract_instagram_shortcode("https://www.instagram.com/p/DhVxIWXRvCK/"),
+            Some("DhVxIWXRvCK".to_string())
+        );
+        assert_eq!(
+            extract_instagram_shortcode("https://www.instagram.com/p/DhDqoxokRqq/?img_index=1"),
+            Some("DhDqoxokRqq".to_string())
+        );
+        assert_eq!(
+            extract_instagram_shortcode("https://www.instagram.com/reel/ABC123_xyz/"),
+            Some("ABC123_xyz".to_string())
+        );
+        assert_eq!(
+            extract_instagram_shortcode("https://instagram.com/p/NoTrailingSlash"),
+            Some("NoTrailingSlash".to_string())
+        );
+        assert_eq!(
+            extract_instagram_shortcode("https://www.facebook.com/p/DhVxIWXRvCK/"),
+            None
+        );
+        assert_eq!(
+            extract_instagram_shortcode("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            None
+        );
+        assert_eq!(
+            extract_instagram_shortcode("https://www.instagram.com/explore/"),
+            None
+        );
+    }
 
     #[test]
     fn extracts_instagram_og_image_and_unescapes_html_entities() {
