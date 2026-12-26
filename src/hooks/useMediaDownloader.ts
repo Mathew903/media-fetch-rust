@@ -1,18 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AUDIO_QUALITIES,
+  type AppError,
   type AudioBitrate,
   type CookieBrowser,
   type CookieSource,
   type DependenciesStatus,
   type DownloadProgressEvent,
+  type ImageFormat,
   type MediaFormat,
   type MediaInfo,
   type Platform,
   type RecentDownload,
+  classifyMediaError,
   detectPlatformFromUrl,
   extractFilename,
-  formatMediaError,
   isValidHttpUrl,
   normalizeUrlInput,
 } from '../domain/media';
@@ -86,9 +88,9 @@ function saveCookieSource(source: CookieSource): void {
   }
 }
 
-function toErrorMessage(error: unknown, fallback: string): string {
-  if (typeof error === 'string' && error.trim()) return formatMediaError(error);
-  if (error instanceof Error && error.message.trim()) return formatMediaError(error.message);
+function extractRawError(error: unknown, fallback: string): string {
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
   return fallback;
 }
 
@@ -97,31 +99,40 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
   const [platform, setPlatform] = useState<Platform>('youtube');
   const [url, setUrl] = useState<string>('');
   const [previewStatus, setPreviewStatus] = useState<PreviewStatus>('empty');
-  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<AppError | null>(null);
   const [mediaInfo, setMediaInfo] = useState<MediaInfo | null>(null);
   const [format, setFormat] = useState<MediaFormat>('mp4');
   const [selectedVideoHeight, setSelectedVideoHeight] = useState<number | null>(null);
   const [selectedAudioBitrate, setSelectedAudioBitrate] = useState<AudioBitrate>(320);
+  const [selectedImageFormat, setSelectedImageFormat] = useState<ImageFormat>('jpg');
   const [outputDir, setOutputDir] = useState<string>(getStoredOutputDir);
   const [cookieSource, setCookieSource] = useState<CookieSource>(getStoredCookieSource);
   const [isDownloading, setIsDownloading] = useState<boolean>(false);
   const [activeDownloadId, setActiveDownloadId] = useState<string | null>(null);
   const [progress, setProgress] = useState<DownloadProgressEvent | null>(null);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<AppError | null>(null);
+  const [completedDownload, setCompletedDownload] = useState<RecentDownload | null>(null);
   const [recentDownloads, setRecentDownloads] = useState<RecentDownload[]>([]);
 
   const fetchSeqRef = useRef(0);
   const activeDownloadIdRef = useRef<string | null>(null);
+  const outputDirRef = useRef<string>(outputDir);
   const activeMetaRef = useRef<{
     title: string;
     platform: Platform;
     format: MediaFormat;
     qualityLabel: string;
+    ext: string;
+    url: string;
   } | null>(null);
 
   useEffect(() => {
     activeDownloadIdRef.current = activeDownloadId;
   }, [activeDownloadId]);
+
+  useEffect(() => {
+    outputDirRef.current = outputDir;
+  }, [outputDir]);
 
   // Load dependencies and default download directory on mount
   useEffect(() => {
@@ -181,19 +192,25 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
           setDownloadError(null);
 
           const meta = activeMetaRef.current;
-          const filePath = event.filePath ?? '';
-          if (filePath) {
-            const recentItem: RecentDownload = {
-              id: event.downloadId,
-              title: meta ? `${meta.title}.${meta.format}` : extractFilename(filePath),
-              platform: meta?.platform ?? 'youtube',
-              format: meta?.format ?? 'mp4',
-              qualityLabel: meta?.qualityLabel ?? '',
-              filePath,
-              completedAt: Date.now(),
-            };
-            setRecentDownloads((prev) => [recentItem, ...prev]);
-          }
+          const rawPath = event.filePath?.trim() ?? '';
+          const resolvedPath = rawPath || outputDirRef.current;
+          const displayTitle = rawPath
+            ? extractFilename(rawPath)
+            : meta
+              ? `${meta.title}.${meta.ext}`
+              : 'Descarga completada';
+
+          const recentItem: RecentDownload = {
+            id: event.downloadId || `dl-${Date.now()}`,
+            title: displayTitle,
+            platform: meta?.platform ?? 'youtube',
+            format: meta?.format ?? 'mp4',
+            qualityLabel: meta?.qualityLabel ?? '',
+            filePath: resolvedPath,
+            completedAt: Date.now(),
+          };
+          setCompletedDownload(recentItem);
+          setRecentDownloads((prev) => [recentItem, ...prev]);
           activeMetaRef.current = null;
         } else if (event.status === 'cancelled') {
           setIsDownloading(false);
@@ -202,12 +219,20 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
           activeMetaRef.current = null;
           setProgress(null);
         } else if (event.status === 'error') {
+          const meta = activeMetaRef.current;
           setIsDownloading(false);
           setActiveDownloadId(null);
           activeDownloadIdRef.current = null;
           activeMetaRef.current = null;
           setDownloadError(
-            event.error ? formatMediaError(event.error) : 'No se pudo completar la descarga.'
+            classifyMediaError(
+              event.error || 'No se pudo completar la descarga.',
+              {
+                platform: meta?.platform,
+                format: meta?.format,
+                url: meta?.url,
+              }
+            )
           );
         }
       })
@@ -232,6 +257,9 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
 
   const handlePlatformChange = useCallback((nextPlatform: Platform) => {
     setPlatform(nextPlatform);
+    if (nextPlatform === 'youtube') {
+      setFormat((prev) => (prev === 'image' ? 'mp4' : prev));
+    }
   }, []);
 
   const handleUrlChange = useCallback((nextUrl: string) => {
@@ -241,6 +269,9 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
     const detected = detectPlatformFromUrl(nextUrl);
     if (detected) {
       setPlatform(detected);
+      if (detected === 'youtube') {
+        setFormat((prev) => (prev === 'image' ? 'mp4' : prev));
+      }
     }
 
     if (!normalizeUrlInput(nextUrl)) {
@@ -255,6 +286,8 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
   const handleFetchInfo = useCallback(
     async (explicitUrl?: string) => {
       const targetUrl = normalizeUrlInput(explicitUrl ?? url);
+      setCompletedDownload(null);
+
       if (!targetUrl) {
         setPreviewStatus('empty');
         setPreviewError(null);
@@ -264,7 +297,13 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
 
       if (!isValidHttpUrl(targetUrl)) {
         setPreviewStatus('error');
-        setPreviewError('Ingresá una URL válida que empiece con http:// o https://.');
+        setPreviewError(
+          classifyMediaError('Invalid URL format', {
+            platform,
+            format,
+            url: targetUrl,
+          })
+        );
         setMediaInfo(null);
         return;
       }
@@ -290,6 +329,11 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
         setSelectedVideoHeight(
           info.videoQualities.length > 0 ? info.videoQualities[0].height : null
         );
+        if (info.mediaKind === 'image') {
+          setFormat('image');
+        } else if (info.platform === 'youtube') {
+          setFormat((prev) => (prev === 'image' ? 'mp4' : prev));
+        }
         setPreviewStatus('ready');
       } catch (err) {
         if (requestSeq !== fetchSeqRef.current) {
@@ -298,11 +342,21 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
         setMediaInfo(null);
         setPreviewStatus('error');
         setPreviewError(
-          toErrorMessage(err, 'No se pudo obtener la información del enlace. Revisá la URL e intentá de nuevo.')
+          classifyMediaError(
+            extractRawError(
+              err,
+              'No se pudo obtener la información del enlace.'
+            ),
+            {
+              platform: detected ?? platform,
+              format,
+              url: targetUrl,
+            }
+          )
         );
       }
     },
-    [cookieSource, service, url]
+    [cookieSource, format, platform, service, url]
   );
 
   const handlePasteFromClipboard = useCallback(async () => {
@@ -315,11 +369,16 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
         setPlatform(detected);
       }
       await handleFetchInfo(text);
-    } catch {
+    } catch (err) {
       setPreviewStatus('error');
-      setPreviewError('No se pudo leer el portapapeles.');
+      setPreviewError(
+        classifyMediaError(extractRawError(err, 'No se pudo leer el portapapeles.'), {
+          platform,
+          format,
+        })
+      );
     }
-  }, [handleFetchInfo, service]);
+  }, [format, handleFetchInfo, platform, service]);
 
   const handleClear = useCallback(() => {
     fetchSeqRef.current += 1;
@@ -329,6 +388,11 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
     setMediaInfo(null);
     setSelectedVideoHeight(null);
     setDownloadError(null);
+    setCompletedDownload(null);
+  }, []);
+
+  const handleDismissCompleted = useCallback(() => {
+    setCompletedDownload(null);
   }, []);
 
   const handlePickFolder = useCallback(async () => {
@@ -366,11 +430,18 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
 
     const targetDir = outputDir.trim();
     if (!targetDir) {
-      setDownloadError('Seleccioná una carpeta de destino antes de descargar.');
+      setDownloadError(
+        classifyMediaError('Output directory is empty', {
+          platform: mediaInfo.platform,
+          format,
+          url: mediaInfo.webpageUrl || normalizeUrlInput(url),
+        })
+      );
       return;
     }
 
     setDownloadError(null);
+    setCompletedDownload(null);
     setIsDownloading(true);
     setProgress({
       downloadId: '',
@@ -384,28 +455,38 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
 
     const audioOption = AUDIO_QUALITIES.find((q) => q.value === selectedAudioBitrate);
     const qualityLabel =
-      format === 'mp4'
-        ? selectedVideoHeight
-          ? `MP4 ${selectedVideoHeight}p`
-          : 'MP4 Mejor calidad'
-        : `MP3 ${audioOption?.shortLabel ?? `${selectedAudioBitrate} kbps`}`;
+      format === 'image'
+        ? `Imagen ${selectedImageFormat.toUpperCase()}`
+        : format === 'mp4'
+          ? selectedVideoHeight
+            ? `MP4 ${selectedVideoHeight}p`
+            : 'MP4 Mejor calidad'
+          : `MP3 ${audioOption?.shortLabel ?? `${selectedAudioBitrate} kbps`}`;
+
+    const ext = format === 'image' ? selectedImageFormat : format;
+    const targetUrl = mediaInfo.webpageUrl || normalizeUrlInput(url);
 
     activeMetaRef.current = {
       title: mediaInfo.title,
       platform: mediaInfo.platform,
       format,
       qualityLabel,
+      ext,
+      url: targetUrl,
     };
 
     try {
       const downloadId = await service.startDownload({
-        url: mediaInfo.webpageUrl || normalizeUrlInput(url),
+        url: targetUrl,
         platform: mediaInfo.platform,
         format,
         videoHeight: format === 'mp4' ? selectedVideoHeight : null,
         audioBitrate: format === 'mp3' ? selectedAudioBitrate : null,
         outputDir: targetDir,
         cookies: cookieSource,
+        imageFormat: format === 'image' ? selectedImageFormat : null,
+        imageUrl: format === 'image' ? (mediaInfo.imageUrl ?? mediaInfo.thumbnailUrl ?? null) : null,
+        title: mediaInfo.title,
       });
 
       setActiveDownloadId(downloadId);
@@ -416,9 +497,26 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
       activeDownloadIdRef.current = null;
       activeMetaRef.current = null;
       setProgress(null);
-      setDownloadError(toErrorMessage(err, 'No se pudo iniciar la descarga.'));
+      setDownloadError(
+        classifyMediaError(extractRawError(err, 'No se pudo iniciar la descarga.'), {
+          platform: mediaInfo.platform,
+          format,
+          url: targetUrl,
+        })
+      );
     }
-  }, [cookieSource, format, isDownloading, mediaInfo, outputDir, selectedAudioBitrate, selectedVideoHeight, service, url]);
+  }, [
+    cookieSource,
+    format,
+    isDownloading,
+    mediaInfo,
+    outputDir,
+    selectedAudioBitrate,
+    selectedImageFormat,
+    selectedVideoHeight,
+    service,
+    url,
+  ]);
 
   const handleCancelDownload = useCallback(async () => {
     const id = activeDownloadIdRef.current;
@@ -426,19 +524,29 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
     try {
       await service.cancelDownload(id);
     } catch (err) {
-      setDownloadError(toErrorMessage(err, 'No se pudo cancelar la descarga.'));
+      setDownloadError(
+        classifyMediaError(extractRawError(err, 'No se pudo cancelar la descarga.'), {
+          platform,
+          format,
+        })
+      );
     }
-  }, [service]);
+  }, [format, platform, service]);
 
   const handleOpenFile = useCallback(
     async (filePath: string) => {
       try {
         await service.openFile(filePath);
       } catch (err) {
-        setDownloadError(toErrorMessage(err, 'No se pudo abrir el archivo.'));
+        setDownloadError(
+          classifyMediaError(extractRawError(err, 'No se pudo abrir el archivo.'), {
+            platform,
+            format,
+          })
+        );
       }
     },
-    [service]
+    [format, platform, service]
   );
 
   const handleRevealInExplorer = useCallback(
@@ -446,10 +554,15 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
       try {
         await service.revealInExplorer(filePath);
       } catch (err) {
-        setDownloadError(toErrorMessage(err, 'No se pudo abrir la carpeta.'));
+        setDownloadError(
+          classifyMediaError(extractRawError(err, 'No se pudo abrir la carpeta.'), {
+            platform,
+            format,
+          })
+        );
       }
     },
-    [service]
+    [format, platform, service]
   );
 
   return {
@@ -462,20 +575,24 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
     format,
     selectedVideoHeight,
     selectedAudioBitrate,
+    selectedImageFormat,
     outputDir,
     cookieSource,
     isDownloading,
     progress,
     downloadError,
+    completedDownload,
     recentDownloads,
     setFormat,
     setSelectedVideoHeight,
     setSelectedAudioBitrate,
+    setSelectedImageFormat,
     handlePlatformChange,
     handleUrlChange,
     handleFetchInfo,
     handlePasteFromClipboard,
     handleClear,
+    handleDismissCompleted,
     handlePickFolder,
     handleCookieSourceChange,
     handlePickCookiesFile,

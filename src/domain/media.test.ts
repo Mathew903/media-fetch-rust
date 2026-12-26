@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  APP_VERSION,
   buildDownloadButtonLabel,
+  classifyMediaError,
   detectPlatformFromUrl,
   extractFilename,
+  extractFolderName,
   formatDuration,
   formatFileSize,
   formatMediaError,
@@ -142,6 +145,26 @@ describe('buildDownloadButtonLabel', () => {
 
     expect(
       buildDownloadButtonLabel({
+        isDownloading: false,
+        format: 'image',
+        selectedVideoHeight: null,
+        selectedAudioBitrate: 320,
+        selectedImageFormat: 'jpg',
+      })
+    ).toBe('Descargar Imagen (JPG)');
+
+    expect(
+      buildDownloadButtonLabel({
+        isDownloading: false,
+        format: 'image',
+        selectedVideoHeight: null,
+        selectedAudioBitrate: 320,
+        selectedImageFormat: 'png',
+      })
+    ).toBe('Descargar Imagen (PNG)');
+
+    expect(
+      buildDownloadButtonLabel({
         isDownloading: true,
         format: 'mp4',
         selectedVideoHeight: 1080,
@@ -160,11 +183,55 @@ describe('progress and filename helpers', () => {
 
     expect(getProgressPhaseLabel('downloading', 'mp4')).toBe('Descargando video y audio...');
     expect(getProgressPhaseLabel('processing', 'mp3')).toBe('Convirtiendo a MP3 (FFmpeg)...');
+    expect(getProgressPhaseLabel('downloading', 'image')).toBe('Descargando imagen...');
+    expect(getProgressPhaseLabel('processing', 'image')).toBe('Convirtiendo imagen (FFmpeg)...');
   });
 
-  it('extracts filenames from Windows and POSIX paths', () => {
+  it('extracts filenames and folder names from Windows and POSIX paths', () => {
     expect(extractFilename('C:\\Users\\matias\\Downloads\\video.mp4')).toBe('video.mp4');
     expect(extractFilename('/tmp/audio.mp3')).toBe('audio.mp3');
+    expect(extractFolderName('C:\\Users\\matias\\Downloads\\')).toBe('Downloads');
+    expect(extractFolderName('/home/user/Videos')).toBe('Videos');
+  });
+});
+
+describe('classifyMediaError', () => {
+  it('maps known errors to calm Spanish titles and messages with technical details', () => {
+    const botErr = classifyMediaError(
+      "ERROR: [youtube] abc: Sign in to confirm you're not a bot.",
+      { platform: 'youtube', format: 'mp4', url: 'https://youtu.be/abc' }
+    );
+    expect(botErr.title).toBe('Verificación de sesión requerida');
+    expect(botErr.message).toContain('YouTube pidió verificar tu sesión');
+    expect(botErr.technicalDetail).toContain(`MediaFetch v${APP_VERSION}`);
+    expect(botErr.technicalDetail).toContain('Plataforma: youtube');
+    expect(botErr.technicalDetail).toContain('Formato: mp4');
+    expect(botErr.technicalDetail).toContain('Sign in to confirm');
+
+    const lockErr = classifyMediaError('ERROR: Could not copy Chrome cookie database (DPAPI)');
+    expect(lockErr.title).toBe('Cookies del navegador bloqueadas');
+    expect(lockErr.message).toContain('Windows bloqueó la lectura de cookies');
+
+    const privErr = classifyMediaError('ERROR: [instagram] p/123: This video is private.');
+    expect(privErr.title).toBe('Contenido privado o no disponible');
+
+    const fmtErr = classifyMediaError('ERROR: Requested format is not available.');
+    expect(fmtErr.title).toBe('Formato o calidad no disponible');
+
+    const netErr = classifyMediaError('ERROR: Unable to download webpage: timed out');
+    expect(netErr.title).toBe('Problema de conexión');
+
+    const urlErr = classifyMediaError('Invalid URL format.');
+    expect(urlErr.title).toBe('Enlace no válido o no compatible');
+  });
+
+  it('never leaks raw English yt-dlp stack traces into user-facing fallback messages', () => {
+    const raw = 'Traceback (most recent call last): yt_dlp.utils.ExtractorError: --cookies-from-browser failed';
+    const err = classifyMediaError(raw, { platform: 'facebook', format: 'mp4' });
+    expect(err.title).toBe('No pudimos procesar este contenido');
+    expect(err.message).not.toContain('Traceback');
+    expect(err.message).not.toContain('ExtractorError');
+    expect(err.technicalDetail).toContain(raw);
   });
 });
 

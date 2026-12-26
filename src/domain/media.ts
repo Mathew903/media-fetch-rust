@@ -1,8 +1,19 @@
 export type Platform = 'youtube' | 'facebook' | 'instagram';
 
-export type MediaFormat = 'mp4' | 'mp3';
+export type MediaFormat = 'mp4' | 'mp3' | 'image';
 
 export type AudioBitrate = 320 | 192 | 128;
+
+export type ImageFormat = 'jpg' | 'png';
+
+export const APP_VERSION = '0.3.0';
+
+export interface AppError {
+  title: string;
+  message: string;
+  technicalDetail: string;
+  context?: string;
+}
 
 export interface VideoQuality {
   height: number;
@@ -19,6 +30,8 @@ export interface MediaInfo {
   platform: Platform;
   webpageUrl: string;
   videoQualities: VideoQuality[];
+  mediaKind?: 'video' | 'image';
+  imageUrl?: string | null;
 }
 
 export type CookieBrowser = 'firefox' | 'chrome' | 'edge' | 'brave' | 'opera';
@@ -36,6 +49,9 @@ export interface DownloadRequest {
   audioBitrate: number | null;
   outputDir: string;
   cookies?: CookieSource;
+  imageFormat?: ImageFormat | null;
+  imageUrl?: string | null;
+  title?: string | null;
 }
 
 export type DownloadStatus =
@@ -83,6 +99,12 @@ export interface AudioQualityOption {
   shortLabel: string;
 }
 
+export interface ImageFormatOption {
+  value: ImageFormat;
+  label: string;
+  shortLabel: string;
+}
+
 export const PLATFORMS: PlatformOption[] = [
   { id: 'youtube', label: 'YouTube' },
   { id: 'facebook', label: 'Facebook' },
@@ -93,6 +115,11 @@ export const AUDIO_QUALITIES: AudioQualityOption[] = [
   { value: 320, label: '320 kbps — Máxima calidad', shortLabel: '320 kbps' },
   { value: 192, label: '192 kbps — Recomendada', shortLabel: '192 kbps' },
   { value: 128, label: '128 kbps — Archivo más liviano', shortLabel: '128 kbps' },
+];
+
+export const IMAGE_FORMATS: ImageFormatOption[] = [
+  { value: 'jpg', label: 'JPG (Original — Máxima calidad)', shortLabel: 'JPG' },
+  { value: 'png', label: 'PNG (Sin pérdida)', shortLabel: 'PNG' },
 ];
 
 export const DEFAULT_VIDEO_QUALITY_LABEL = 'Mejor calidad disponible';
@@ -216,9 +243,15 @@ export function buildDownloadButtonLabel(params: {
   format: MediaFormat;
   selectedVideoHeight: number | null;
   selectedAudioBitrate: AudioBitrate;
+  selectedImageFormat?: ImageFormat;
 }): string {
   if (params.isDownloading) {
     return 'Descargando...';
+  }
+
+  if (params.format === 'image') {
+    const imgExt = (params.selectedImageFormat ?? 'jpg').toUpperCase();
+    return `Descargar Imagen (${imgExt})`;
   }
 
   if (params.format === 'mp4') {
@@ -236,8 +269,10 @@ export function getProgressPhaseLabel(status: DownloadStatus, format: MediaForma
     case 'starting':
       return 'Preparando descarga...';
     case 'downloading':
+      if (format === 'image') return 'Descargando imagen...';
       return format === 'mp3' ? 'Descargando audio...' : 'Descargando video y audio...';
     case 'processing':
+      if (format === 'image') return 'Convirtiendo imagen (FFmpeg)...';
       return format === 'mp3'
         ? 'Convirtiendo a MP3 (FFmpeg)...'
         : 'Combinando audio y video (FFmpeg)...';
@@ -268,6 +303,112 @@ export function extractFilename(filePath: string): string {
   const normalized = filePath.replace(/\\/g, '/');
   const segments = normalized.split('/').filter(Boolean);
   return segments[segments.length - 1] ?? filePath;
+}
+
+export function extractFolderName(dirPath: string): string {
+  const normalized = dirPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const segments = normalized.split('/').filter(Boolean);
+  return segments[segments.length - 1] ?? dirPath;
+}
+
+export function classifyMediaError(
+  raw: string,
+  context?: { platform?: string; format?: string; url?: string }
+): AppError {
+  const trimmed = raw.trim();
+  const timestamp = new Date().toISOString();
+  const contextParts: string[] = [];
+  if (context?.platform) contextParts.push(`platform=${context.platform}`);
+  if (context?.format) contextParts.push(`format=${context.format}`);
+
+  const technicalDetail = [
+    `MediaFetch v${APP_VERSION}`,
+    `Fecha: ${timestamp}`,
+    `Plataforma: ${context?.platform ?? 'N/A'}`,
+    `Formato: ${context?.format ?? 'N/A'}`,
+    `URL: ${context?.url ?? 'N/A'}`,
+    `Detalle: ${trimmed || 'Sin detalle técnico adicional.'}`,
+  ].join('\n');
+
+  const base = {
+    technicalDetail,
+    context: contextParts.length > 0 ? contextParts.join(', ') : undefined,
+  };
+
+  if (/Sign in to confirm|not a bot/i.test(trimmed)) {
+    return {
+      ...base,
+      title: 'Verificación de sesión requerida',
+      message:
+        'YouTube pidió verificar tu sesión. Elegí un navegador (recomendado: Firefox) o un archivo cookies.txt en «Sesión» más abajo y volvé a intentar.',
+    };
+  }
+
+  if (/Could not copy|DPAPI|database is locked|App-Bound/i.test(trimmed)) {
+    return {
+      ...base,
+      title: 'Cookies del navegador bloqueadas',
+      message:
+        'Windows bloqueó la lectura de cookies de ese navegador mientras está abierto. Cerralo o usá Firefox / un archivo cookies.txt.',
+    };
+  }
+
+  if (
+    /invalid url|unsupported url|unsupported platform|only http:\/\/ and https:\/\/|ingresá una url válida|url cannot be empty|missing a valid host/i.test(
+      trimmed
+    )
+  ) {
+    return {
+      ...base,
+      title: 'Enlace no válido o no compatible',
+      message:
+        'Revisá que el enlace esté completo (empezando con https://) y pertenezca a YouTube, Facebook o Instagram.',
+    };
+  }
+
+  if (
+    /requested format is not available|no suitable formats|format.*not available/i.test(trimmed)
+  ) {
+    return {
+      ...base,
+      title: 'Formato o calidad no disponible',
+      message:
+        'La calidad seleccionada no está disponible para este contenido. Probá elegir otra calidad o formato.',
+    };
+  }
+
+  if (
+    /timed out|timeout|network|connection|failed to resolve|getaddrinfo|econnreset|unable to download webpage|dns|socket/i.test(
+      trimmed
+    )
+  ) {
+    return {
+      ...base,
+      title: 'Problema de conexión',
+      message:
+        'No pudimos conectarnos al servidor en este momento. Verificá tu conexión a internet e intentá nuevamente.',
+    };
+  }
+
+  if (
+    /private|unavailable|login required|not available|removed|doesn't exist|no video in this post|no image url|require login|http 403|http 404|video privado/i.test(
+      trimmed
+    )
+  ) {
+    return {
+      ...base,
+      title: 'Contenido privado o no disponible',
+      message:
+        'Esta publicación puede ser privada, haber sido eliminada o requerir inicio de sesión. Si tenés acceso, probá configurar tus cookies en «Sesión».',
+    };
+  }
+
+  return {
+    ...base,
+    title: 'No pudimos procesar este contenido',
+    message:
+      'El enlace puede ser privado o haber cambiado de formato. Probá nuevamente o copiá el reporte técnico para revisarlo.',
+  };
 }
 
 export function formatMediaError(raw: string): string {

@@ -14,6 +14,11 @@ pub enum Platform {
 pub enum MediaFormat {
     Mp4,
     Mp3,
+    Image,
+}
+
+fn default_media_kind() -> String {
+    "video".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +40,10 @@ pub struct MediaInfo {
     pub platform: Platform,
     pub webpage_url: String,
     pub video_qualities: Vec<VideoQualityOption>,
+    #[serde(default = "default_media_kind")]
+    pub media_kind: String,
+    #[serde(default)]
+    pub image_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +76,12 @@ pub struct DownloadRequest {
     pub output_dir: String,
     #[serde(default)]
     pub cookies: Option<CookieSource>,
+    #[serde(default)]
+    pub image_format: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -214,6 +229,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&Platform::Instagram).unwrap(), "\"instagram\"");
         assert_eq!(serde_json::to_string(&MediaFormat::Mp4).unwrap(), "\"mp4\"");
         assert_eq!(serde_json::to_string(&MediaFormat::Mp3).unwrap(), "\"mp3\"");
+        assert_eq!(serde_json::to_string(&MediaFormat::Image).unwrap(), "\"image\"");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 import type { ClipboardEvent, KeyboardEvent } from 'react';
+import type { Platform } from '../domain/media';
 
 interface UrlInputSectionProps {
+  platform?: Platform;
   url: string;
   isLoading: boolean;
   disabled?: boolean;
@@ -11,6 +13,7 @@ interface UrlInputSectionProps {
 }
 
 export function UrlInputSection({
+  platform = 'youtube',
   url,
   isLoading,
   disabled,
@@ -37,7 +40,7 @@ export function UrlInputSection({
   return (
     <section className="field-group">
       <label htmlFor="url-input" className="field-label">
-        2. Enlace del video
+        {platform === 'youtube' ? '2. Enlace del video' : '2. Enlace de la publicación o video'}
       </label>
       <div className="url-row">
         <div className="url-input-wrap">

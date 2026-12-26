@@ -18,6 +18,9 @@
   --warning-bg: #fffbeb;
   --warning-border: #fde68a;
   --warning-text: #92400e;
+  --warning-accent: #d97706;
+  --success: #16a34a;
+  --success-fg: #ffffff;
   --skeleton-a: #e2e8f0;
   --skeleton-b: #f1f5f9;
   --radius-sm: 4px;
@@ -45,6 +48,9 @@
   --warning-bg: #292011;
   --warning-border: #59431d;
   --warning-text: #fcd34d;
+  --warning-accent: #f59e0b;
+  --success: #22c55e;
+  --success-fg: #052e16;
   --skeleton-a: #222733;
   --skeleton-b: #2b3140;
 }
@@ -478,6 +484,16 @@ body {
   color: var(--text-muted);
 }
 
+.type-badge {
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+  color: var(--text);
+}
+
 .ready-label {
   font-size: 12px;
   color: var(--text-muted);
@@ -667,6 +683,141 @@ body {
   padding-top: 2px;
 }
 
+/* Elegant Error Card */
+.error-card {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background-color: var(--surface-subtle);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.error-card-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.error-card-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-md);
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--warning-accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.error-card-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.error-card-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.error-card-message {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.error-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+/* Completion Card */
+.completion-card {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--success);
+  background-color: var(--surface-subtle);
+  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.completion-card-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.completion-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background-color: var(--success);
+  color: var(--success-fg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.completion-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.completion-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.completion-subtitle {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.completion-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.completion-dismiss {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  line-height: 1;
+}
+
+.completion-dismiss:hover {
+  color: var(--text);
+  background-color: var(--secondary);
+}
+
 /* Alerts */
 .inline-error {
   padding: 10px 12px;
@@ -853,5 +1004,14 @@ body {
   .action-bar {
     flex-direction: column-reverse;
     align-items: stretch;
+  }
+
+  .completion-card {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .completion-actions {
+    justify-content: flex-end;
   }
 }

@@ -126,7 +126,8 @@ describe('useMediaDownloader', () => {
     });
 
     expect(result.current.previewStatus).toBe('error');
-    expect(result.current.previewError).toBe('Video privado');
+    expect(result.current.previewError?.title).toBe('Contenido privado o no disponible');
+    expect(result.current.previewError?.technicalDetail).toContain('Video privado');
 
     act(() => {
       result.current.handleClear();
@@ -137,7 +138,7 @@ describe('useMediaDownloader', () => {
     expect(result.current.previewError).toBeNull();
   });
 
-  it('runs full download lifecycle and records completed item in recentDownloads', async () => {
+  it('runs full download lifecycle and records completed item in completionCard and recentDownloads', async () => {
     const { service, emitProgress } = createMockService();
     const { result } = renderHook(() => useMediaDownloader(service));
 
@@ -161,6 +162,9 @@ describe('useMediaDownloader', () => {
       audioBitrate: null,
       outputDir: 'C:\\Users\\test\\Downloads',
       cookies: { mode: 'none' },
+      imageFormat: null,
+      imageUrl: null,
+      title: 'Me at the zoo',
     });
     expect(result.current.isDownloading).toBe(true);
 
@@ -191,11 +195,104 @@ describe('useMediaDownloader', () => {
     });
 
     expect(result.current.isDownloading).toBe(false);
+    expect(result.current.completedDownload?.title).toBe('Me at the zoo.mp4');
     expect(result.current.recentDownloads).toHaveLength(1);
     expect(result.current.recentDownloads[0].title).toBe('Me at the zoo.mp4');
     expect(result.current.recentDownloads[0].filePath).toBe(
       'C:\\Users\\test\\Downloads\\Me at the zoo.mp4'
     );
+
+    act(() => {
+      result.current.handleDismissCompleted();
+    });
+    expect(result.current.completedDownload).toBeNull();
+  });
+
+  it('always creates completedDownload and recentDownload even when event.filePath is empty', async () => {
+    const { service, emitProgress } = createMockService();
+    const { result } = renderHook(() => useMediaDownloader(service));
+
+    await waitFor(() => {
+      expect(result.current.outputDir).toBe('C:\\Users\\test\\Downloads');
+    });
+
+    await act(async () => {
+      await result.current.handleFetchInfo(SAMPLE_MEDIA.webpageUrl);
+    });
+
+    await act(async () => {
+      await result.current.handleStartDownload();
+    });
+
+    act(() => {
+      emitProgress({
+        downloadId: 'dl-1',
+        status: 'completed',
+        percent: 100,
+        speed: null,
+        eta: null,
+        filePath: null,
+        error: null,
+      });
+    });
+
+    expect(result.current.completedDownload).not.toBeNull();
+    expect(result.current.completedDownload?.filePath).toBe('C:\\Users\\test\\Downloads');
+    expect(result.current.recentDownloads).toHaveLength(1);
+  });
+
+  it('auto-selects image format for Instagram photo posts and passes image fields to startDownload', async () => {
+    const { service } = createMockService();
+    vi.mocked(service.fetchMediaInfo).mockResolvedValueOnce({
+      id: 'DC8xExample',
+      title: 'Foto nocturna',
+      uploader: '@estudio.luz',
+      durationSeconds: null,
+      thumbnailUrl: 'https://cdn.example.com/photo.jpg',
+      platform: 'instagram',
+      webpageUrl: 'https://www.instagram.com/p/DC8xExample/',
+      videoQualities: [],
+      mediaKind: 'image',
+      imageUrl: 'https://cdn.example.com/photo.jpg',
+    });
+
+    const { result } = renderHook(() => useMediaDownloader(service));
+
+    await waitFor(() => {
+      expect(result.current.outputDir).toBe('C:\\Users\\test\\Downloads');
+    });
+
+    await act(async () => {
+      await result.current.handleFetchInfo('https://www.instagram.com/p/DC8xExample/');
+    });
+
+    expect(result.current.format).toBe('image');
+
+    act(() => {
+      result.current.setSelectedImageFormat('png');
+    });
+
+    await act(async () => {
+      await result.current.handleStartDownload();
+    });
+
+    expect(service.startDownload).toHaveBeenCalledWith({
+      url: 'https://www.instagram.com/p/DC8xExample/',
+      platform: 'instagram',
+      format: 'image',
+      videoHeight: null,
+      audioBitrate: null,
+      outputDir: 'C:\\Users\\test\\Downloads',
+      cookies: { mode: 'none' },
+      imageFormat: 'png',
+      imageUrl: 'https://cdn.example.com/photo.jpg',
+      title: 'Foto nocturna',
+    });
+
+    act(() => {
+      result.current.handlePlatformChange('youtube');
+    });
+    expect(result.current.format).toBe('mp4');
   });
 
   it('cancels active download and resets downloading state on cancelled event', async () => {
@@ -314,9 +411,11 @@ describe('useMediaDownloader', () => {
       await result.current.handleFetchInfo(SAMPLE_MEDIA.webpageUrl);
     });
 
-    expect(result.current.previewError).toBe(
+    expect(result.current.previewError?.title).toBe('Verificación de sesión requerida');
+    expect(result.current.previewError?.message).toBe(
       'YouTube pidió verificar tu sesión. Elegí un navegador (recomendado: Firefox) o un archivo cookies.txt en «Sesión» más abajo y volvé a intentar.'
     );
+    expect(result.current.previewError?.technicalDetail).toContain('Sign in to confirm');
 
     await act(async () => {
       await result.current.handleFetchInfo(SAMPLE_MEDIA.webpageUrl);
@@ -338,8 +437,10 @@ describe('useMediaDownloader', () => {
       });
     });
 
-    expect(result.current.downloadError).toBe(
+    expect(result.current.downloadError?.title).toBe('Cookies del navegador bloqueadas');
+    expect(result.current.downloadError?.message).toBe(
       'Windows bloqueó la lectura de cookies de ese navegador mientras está abierto. Cerralo o usá Firefox / un archivo cookies.txt.'
     );
+    expect(result.current.downloadError?.technicalDetail).toContain('DPAPI');
   });
 });

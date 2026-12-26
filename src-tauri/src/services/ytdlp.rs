@@ -16,9 +16,11 @@ use crate::domain::media::{
 use crate::services::binaries::{
     apply_no_window_std, apply_no_window_tokio, resolve_deno, resolve_ffmpeg, resolve_ytdlp,
 };
+use crate::services::images;
 
 const PROGRESS_TEMPLATE: &str =
     "download:PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.status)s";
+const MEDIAFETCH_FILE_PREFIX: &str = "MEDIAFETCH_FILE:";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedProgress {
@@ -74,6 +76,18 @@ pub fn parse_progress_line(line: &str) -> Option<ParsedProgress> {
         eta,
         status,
     })
+}
+
+/// Parses a printed filepath marker emitted by yt-dlp:
+/// `MEDIAFETCH_FILE:<path>`
+pub fn parse_mediafetch_file_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix(MEDIAFETCH_FILE_PREFIX)?.trim();
+    if rest.is_empty() || rest.eq_ignore_ascii_case("na") || rest.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(rest.to_string())
+    }
 }
 
 pub fn quality_label_for_height(height: u32) -> String {
@@ -227,6 +241,8 @@ pub fn parse_media_info_json(
         platform,
         webpage_url,
         video_qualities,
+        media_kind: "video".to_string(),
+        image_url: None,
     })
 }
 
@@ -259,12 +275,24 @@ pub fn append_cookie_args(
     Ok(())
 }
 
-/// Fetches media metadata using `yt-dlp --dump-single-json`.
+/// Fetches media metadata using `yt-dlp --dump-single-json`, falling back to
+/// direct image post metadata extraction for Facebook and Instagram photo posts.
 pub async fn fetch_media_info(
     url: &str,
     cookies: Option<&CookieSource>,
 ) -> Result<MediaInfo, String> {
     let platform = detect_platform(url)?;
+    let trimmed_url = url.trim();
+    let lower_url = trimmed_url.to_ascii_lowercase();
+    let is_social_image_candidate = matches!(platform, Platform::Facebook | Platform::Instagram)
+        && (lower_url.contains("/photo") || lower_url.contains("/p/"));
+
+    if platform == Platform::Facebook && lower_url.contains("/photo") {
+        if let Ok(img_info) = images::fetch_image_post_info(trimmed_url, platform, cookies).await {
+            return Ok(img_info);
+        }
+    }
+
     let ytdlp_path = resolve_ytdlp()
         .ok_or_else(|| "yt-dlp binary not found. Please ensure yt-dlp is installed.".to_string())?;
 
@@ -277,7 +305,7 @@ pub async fn fetch_media_info(
     append_js_runtime_args(&mut args, resolve_deno().as_deref());
     append_cookie_args(&mut args, cookies)?;
     args.push("--".to_string());
-    args.push(url.trim().to_string());
+    args.push(trimmed_url.to_string());
 
     let mut cmd = TokioCommand::new(&ytdlp_path);
     cmd.env("PYTHONUTF8", "1")
@@ -293,6 +321,13 @@ pub async fn fetch_media_info(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if matches!(platform, Platform::Facebook | Platform::Instagram) {
+            if let Ok(img_info) =
+                images::fetch_image_post_info(trimmed_url, platform, cookies).await
+            {
+                return Ok(img_info);
+            }
+        }
         return Err(if stderr.is_empty() {
             "yt-dlp failed to fetch media info.".to_string()
         } else {
@@ -301,7 +336,15 @@ pub async fn fetch_media_info(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_media_info_json(&stdout, platform, url.trim())
+    let info = parse_media_info_json(&stdout, platform, trimmed_url)?;
+
+    if is_social_image_candidate && info.video_qualities.is_empty() {
+        if let Ok(img_info) = images::fetch_image_post_info(trimmed_url, platform, cookies).await {
+            return Ok(img_info);
+        }
+    }
+
+    Ok(info)
 }
 
 /// Computes the value to pass to `yt-dlp`'s `--ffmpeg-location` flag.
@@ -342,12 +385,15 @@ pub fn build_download_args(
         "--concurrent-fragments".to_string(),
         "4".to_string(),
         "--no-playlist".to_string(),
+        "--progress".to_string(),
         "--newline".to_string(),
         "--no-warnings".to_string(),
         "--progress-template".to_string(),
         PROGRESS_TEMPLATE.to_string(),
         "--print".to_string(),
-        "after_move:filepath".to_string(),
+        "before_dl:MEDIAFETCH_FILE:%(filename)s".to_string(),
+        "--print".to_string(),
+        "after_move:MEDIAFETCH_FILE:%(filepath)s".to_string(),
         "-o".to_string(),
         output_template,
     ];
@@ -383,6 +429,9 @@ pub fn build_download_args(
             args.push("--embed-thumbnail".to_string());
             args.push("--add-metadata".to_string());
         }
+        MediaFormat::Image => {
+            return Err("Image downloads are handled directly and do not use yt-dlp.".to_string());
+        }
     }
 
     args.push("--".to_string());
@@ -409,13 +458,37 @@ impl DownloadManager {
             return Err("Output directory cannot be empty.".to_string());
         }
 
+        let download_id = Uuid::new_v4().to_string();
+
+        if req.format == MediaFormat::Image {
+            let _ = app.emit(
+                "download-progress",
+                DownloadProgressEvent {
+                    download_id: download_id.clone(),
+                    status: "starting".to_string(),
+                    percent: 0.0,
+                    speed: None,
+                    eta: None,
+                    file_path: None,
+                    error: None,
+                },
+            );
+
+            let cancelled_ids = Arc::clone(&self.cancelled_ids);
+            let task_download_id = download_id.clone();
+            tauri::async_runtime::spawn(async move {
+                images::download_image(app, task_download_id, req, cancelled_ids).await;
+            });
+
+            return Ok(download_id);
+        }
+
         let ytdlp_path = resolve_ytdlp().ok_or_else(|| {
             "yt-dlp binary not found. Please ensure yt-dlp is installed.".to_string()
         })?;
         let ffmpeg_location = resolve_ffmpeg().map(|p| ffmpeg_location_from_path(&p));
         let deno_path = resolve_deno();
 
-        let download_id = Uuid::new_v4().to_string();
         let args = build_download_args(&req, ffmpeg_location.as_deref(), deno_path.as_deref())?;
 
         let _ = app.emit(
@@ -438,6 +511,7 @@ impl DownloadManager {
         tauri::async_runtime::spawn(async move {
             let mut cmd = TokioCommand::new(&ytdlp_path);
             cmd.env("PYTHONUTF8", "1")
+                .env("PYTHONUNBUFFERED", "1")
                 .args(&args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -471,14 +545,42 @@ impl DownloadManager {
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
 
+            let stderr_app = app.clone();
+            let stderr_download_id = task_download_id.clone();
             let stderr_handle = tauri::async_runtime::spawn(async move {
                 let mut err_lines = Vec::new();
                 if let Some(err) = stderr {
                     let mut reader = BufReader::new(err).lines();
                     while let Ok(Some(line)) = reader.next_line().await {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            err_lines.push(trimmed.to_string());
+                        if let Some(progress) = parse_progress_line(&line) {
+                            let status = if progress.status == "finished" {
+                                "processing".to_string()
+                            } else {
+                                "downloading".to_string()
+                            };
+                            let percent = if status == "processing" {
+                                100.0
+                            } else {
+                                progress.percent
+                            };
+
+                            let _ = stderr_app.emit(
+                                "download-progress",
+                                DownloadProgressEvent {
+                                    download_id: stderr_download_id.clone(),
+                                    status,
+                                    percent,
+                                    speed: progress.speed,
+                                    eta: progress.eta,
+                                    file_path: None,
+                                    error: None,
+                                },
+                            );
+                        } else {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                err_lines.push(trimmed.to_string());
+                            }
                         }
                     }
                 }
@@ -514,11 +616,8 @@ impl DownloadManager {
                                 error: None,
                             },
                         );
-                    } else {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() && !trimmed.starts_with('[') {
-                            final_file_path = Some(trimmed.to_string());
-                        }
+                    } else if let Some(captured) = parse_mediafetch_file_line(&line) {
+                        final_file_path = Some(captured);
                     }
                 }
             }
@@ -669,6 +768,17 @@ mod tests {
     }
 
     #[test]
+    fn parses_mediafetch_file_marker_lines() {
+        assert_eq!(
+            parse_mediafetch_file_line("MEDIAFETCH_FILE:C:\\Downloads\\video.mp4\r\n").as_deref(),
+            Some("C:\\Downloads\\video.mp4")
+        );
+        assert!(parse_mediafetch_file_line("MEDIAFETCH_FILE:NA").is_none());
+        assert!(parse_mediafetch_file_line("MEDIAFETCH_FILE:   ").is_none());
+        assert!(parse_mediafetch_file_line("PROG|50.0%|2.0MiB/s|00:05|downloading").is_none());
+    }
+
+    #[test]
     fn builds_mp4_args_with_height_and_ffmpeg_dir() {
         let req = DownloadRequest {
             url: "https://www.youtube.com/watch?v=abc123".to_string(),
@@ -678,6 +788,9 @@ mod tests {
             audio_bitrate: None,
             output_dir: "C:\\Downloads".to_string(),
             cookies: None,
+            image_format: None,
+            image_url: None,
+            title: None,
         };
         let args = build_download_args(
             &req,
@@ -689,9 +802,11 @@ mod tests {
         assert!(args.contains(&"--concurrent-fragments".to_string()));
         assert!(args.contains(&"4".to_string()));
         assert!(args.contains(&"--no-playlist".to_string()));
+        assert!(args.contains(&"--progress".to_string()));
         assert!(args.contains(&"--newline".to_string()));
         assert!(args.contains(&"--no-warnings".to_string()));
-        assert!(args.contains(&"after_move:filepath".to_string()));
+        assert!(args.contains(&"before_dl:MEDIAFETCH_FILE:%(filename)s".to_string()));
+        assert!(args.contains(&"after_move:MEDIAFETCH_FILE:%(filepath)s".to_string()));
         assert!(args.contains(&"--ffmpeg-location".to_string()));
         assert!(args.contains(&"C:\\ffmpeg\\bin".to_string()));
         let js_idx = args
@@ -717,6 +832,9 @@ mod tests {
             audio_bitrate: None,
             output_dir: "C:\\Downloads".to_string(),
             cookies: None,
+            image_format: None,
+            image_url: None,
+            title: None,
         };
         let args = build_download_args(&req, None, None).unwrap();
 
@@ -752,6 +870,9 @@ mod tests {
             audio_bitrate: Some(320),
             output_dir: "C:\\Music".to_string(),
             cookies: None,
+            image_format: None,
+            image_url: None,
+            title: None,
         };
         let args = build_download_args(&req, None, None).unwrap();
 
@@ -777,6 +898,9 @@ mod tests {
             cookies: Some(CookieSource::Browser {
                 browser: "firefox".to_string(),
             }),
+            image_format: None,
+            image_url: None,
+            title: None,
         };
 
         let browser_args = build_download_args(&base_req, None, None).unwrap();

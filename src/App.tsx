@@ -1,4 +1,6 @@
+import { CompletionCard } from './components/CompletionCard';
 import { DestinationRow } from './components/DestinationRow';
+import { ErrorCard } from './components/ErrorCard';
 import { FormatQualitySection } from './components/FormatQualitySection';
 import { Header } from './components/Header';
 import { PlatformSelector } from './components/PlatformSelector';
@@ -35,6 +37,7 @@ export function App() {
     format: downloader.format,
     selectedVideoHeight: downloader.selectedVideoHeight,
     selectedAudioBitrate: downloader.selectedAudioBitrate,
+    selectedImageFormat: downloader.selectedImageFormat,
   });
 
   return (
@@ -70,6 +73,7 @@ export function App() {
         />
 
         <UrlInputSection
+          platform={downloader.platform}
           url={downloader.url}
           isLoading={downloader.previewStatus === 'loading'}
           disabled={downloader.isDownloading}
@@ -88,14 +92,17 @@ export function App() {
 
         <section className="options-section">
           <FormatQualitySection
+            platform={downloader.platform}
             format={downloader.format}
             videoQualities={downloader.mediaInfo?.videoQualities ?? []}
             selectedVideoHeight={downloader.selectedVideoHeight}
             selectedAudioBitrate={downloader.selectedAudioBitrate}
+            selectedImageFormat={downloader.selectedImageFormat}
             disabled={downloader.isDownloading}
             onFormatChange={downloader.setFormat}
             onVideoHeightChange={downloader.setSelectedVideoHeight}
             onAudioBitrateChange={downloader.setSelectedAudioBitrate}
+            onImageFormatChange={downloader.setSelectedImageFormat}
           />
 
           <DestinationRow
@@ -116,9 +123,24 @@ export function App() {
           )}
 
           {downloader.downloadError && (
-            <div className="inline-error" role="alert">
-              {downloader.downloadError}
-            </div>
+            <ErrorCard
+              error={downloader.downloadError}
+              onRetry={
+                downloader.mediaInfo && !downloader.isDownloading
+                  ? downloader.handleStartDownload
+                  : undefined
+              }
+            />
+          )}
+
+          {downloader.completedDownload && !downloader.isDownloading && (
+            <CompletionCard
+              download={downloader.completedDownload}
+              outputDir={downloader.outputDir}
+              onOpenFile={downloader.handleOpenFile}
+              onRevealInExplorer={downloader.handleRevealInExplorer}
+              onDismiss={downloader.handleDismissCompleted}
+            />
           )}
 
           <div className="action-bar">
