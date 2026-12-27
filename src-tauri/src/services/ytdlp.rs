@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use serde::Deserialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -21,6 +22,40 @@ use crate::services::images;
 const PROGRESS_TEMPLATE: &str =
     "download:PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.status)s";
 const MEDIAFETCH_FILE_PREFIX: &str = "MEDIAFETCH_FILE:";
+const MEDIA_RULES_JSON: &str = include_str!("../../../shared/media-rules.json");
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaRules {
+    pub concurrent_fragments: u32,
+    pub retries: u32,
+    pub fragment_retries: u32,
+    pub extractor_retries: u32,
+    pub trim_filenames: u32,
+    pub output_template: String,
+    pub mp4_selector_with_height: String,
+    pub mp4_selector_best: String,
+    pub mp4_selector_youtube_cookies_with_height: String,
+    pub mp4_selector_youtube_cookies_best: String,
+    pub mp3_format_youtube_cookies: String,
+}
+
+static MEDIA_RULES: OnceLock<MediaRules> = OnceLock::new();
+
+pub fn media_rules() -> &'static MediaRules {
+    MEDIA_RULES.get_or_init(|| {
+        serde_json::from_str(MEDIA_RULES_JSON)
+            .expect("shared/media-rules.json must be valid MediaRules JSON")
+    })
+}
+
+fn has_active_cookies(cookies: Option<&CookieSource>) -> bool {
+    match cookies {
+        Some(CookieSource::Browser { .. }) => true,
+        Some(CookieSource::File { path }) => !path.trim().is_empty(),
+        None | Some(CookieSource::None) => false,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedProgress {
@@ -396,27 +431,28 @@ pub fn build_download_args(
     ffmpeg_location: Option<&Path>,
     deno_path: Option<&Path>,
 ) -> Result<Vec<String>, String> {
+    let rules = media_rules();
     let output_template = PathBuf::from(&req.output_dir)
-        .join("%(title).80s.%(ext)s")
+        .join(&rules.output_template)
         .to_string_lossy()
         .to_string();
 
     let mut args = vec![
         "--concurrent-fragments".to_string(),
-        "4".to_string(),
+        rules.concurrent_fragments.to_string(),
         "--retries".to_string(),
-        "3".to_string(),
+        rules.retries.to_string(),
         "--fragment-retries".to_string(),
-        "3".to_string(),
+        rules.fragment_retries.to_string(),
         "--extractor-retries".to_string(),
-        "2".to_string(),
+        rules.extractor_retries.to_string(),
         "--no-playlist".to_string(),
         "--progress".to_string(),
         "--newline".to_string(),
         "--no-warnings".to_string(),
         "--windows-filenames".to_string(),
         "--trim-filenames".to_string(),
-        "120".to_string(),
+        rules.trim_filenames.to_string(),
         "--progress-template".to_string(),
         PROGRESS_TEMPLATE.to_string(),
         "--print".to_string(),
@@ -435,13 +471,27 @@ pub fn build_download_args(
     append_js_runtime_args(&mut args, deno_path);
     append_cookie_args(&mut args, req.cookies.as_ref())?;
 
+    let is_youtube_with_cookies =
+        req.platform == Platform::Youtube && has_active_cookies(req.cookies.as_ref());
+
     match req.format {
         MediaFormat::Mp4 => {
             let format_selector = match req.video_height {
-                Some(h) => format!(
-                    "bestvideo[height<={h}][vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/bestvideo[height<={h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
-                ),
-                None => "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string(),
+                Some(h) => {
+                    let template = if is_youtube_with_cookies {
+                        &rules.mp4_selector_youtube_cookies_with_height
+                    } else {
+                        &rules.mp4_selector_with_height
+                    };
+                    template.replace("{h}", &h.to_string())
+                }
+                None => {
+                    if is_youtube_with_cookies {
+                        rules.mp4_selector_youtube_cookies_best.clone()
+                    } else {
+                        rules.mp4_selector_best.clone()
+                    }
+                }
             };
             args.push("-f".to_string());
             args.push(format_selector);
@@ -450,6 +500,10 @@ pub fn build_download_args(
         }
         MediaFormat::Mp3 => {
             let bitrate = req.audio_bitrate.unwrap_or(192);
+            if is_youtube_with_cookies {
+                args.push("-f".to_string());
+                args.push(rules.mp3_format_youtube_cookies.clone());
+            }
             args.push("-x".to_string());
             args.push("--audio-format".to_string());
             args.push("mp3".to_string());
@@ -1068,5 +1122,81 @@ mod tests {
         let info = parse_media_info_json(sample, Platform::Youtube, "https://youtu.be/sb123").unwrap();
         assert_eq!(info.video_qualities.len(), 1);
         assert_eq!(info.video_qualities[0].height, 720);
+    }
+
+    #[test]
+    fn loads_shared_media_rules() {
+        let rules = media_rules();
+        assert_eq!(rules.concurrent_fragments, 4);
+        assert_eq!(rules.retries, 3);
+        assert_eq!(rules.fragment_retries, 3);
+        assert_eq!(rules.extractor_retries, 2);
+        assert_eq!(rules.trim_filenames, 120);
+        assert_eq!(rules.output_template, "%(title).80s.%(ext)s");
+        assert!(rules
+            .mp4_selector_youtube_cookies_with_height
+            .contains("protocol^=m3u8"));
+        assert!(rules
+            .mp4_selector_youtube_cookies_best
+            .contains("protocol^=m3u8"));
+        assert_eq!(
+            rules.mp3_format_youtube_cookies,
+            "bestaudio[protocol^=m3u8]/bestaudio/best"
+        );
+    }
+
+    #[test]
+    fn builds_youtube_cookie_args_with_m3u8_priority() {
+        let mp4_height_req = DownloadRequest {
+            url: "https://www.youtube.com/watch?v=abc123".to_string(),
+            platform: Platform::Youtube,
+            format: MediaFormat::Mp4,
+            video_height: Some(720),
+            audio_bitrate: None,
+            output_dir: "C:\\Downloads".to_string(),
+            cookies: Some(CookieSource::Browser {
+                browser: "firefox".to_string(),
+            }),
+            image_format: None,
+            image_url: None,
+            title: None,
+        };
+        let args = build_download_args(&mp4_height_req, None, None).unwrap();
+        let f_idx = args.iter().position(|a| a == "-f").unwrap();
+        assert!(args[f_idx + 1].starts_with(
+            "bestvideo[height<=720][vcodec^=avc1][protocol^=m3u8]+bestaudio[protocol^=m3u8]/"
+        ));
+
+        let mp4_best_req = DownloadRequest {
+            video_height: None,
+            cookies: Some(CookieSource::File {
+                path: "C:\\cookies.txt".to_string(),
+            }),
+            ..mp4_height_req.clone()
+        };
+        let best_args = build_download_args(&mp4_best_req, None, None).unwrap();
+        let best_f_idx = best_args.iter().position(|a| a == "-f").unwrap();
+        assert!(best_args[best_f_idx + 1]
+            .starts_with("bestvideo[vcodec^=avc1][protocol^=m3u8]+bestaudio[protocol^=m3u8]/"));
+
+        let mp3_req = DownloadRequest {
+            format: MediaFormat::Mp3,
+            video_height: None,
+            audio_bitrate: Some(192),
+            ..mp4_best_req
+        };
+        let mp3_args = build_download_args(&mp3_req, None, None).unwrap();
+        let mp3_f_idx = mp3_args.iter().position(|a| a == "-f").unwrap();
+        assert_eq!(mp3_args[mp3_f_idx + 1], "bestaudio[protocol^=m3u8]/bestaudio/best");
+
+        // Non-YouTube platforms with cookies must not force YouTube m3u8 selector
+        let fb_req = DownloadRequest {
+            url: "https://www.facebook.com/watch/?v=123".to_string(),
+            platform: Platform::Facebook,
+            ..mp4_height_req
+        };
+        let fb_args = build_download_args(&fb_req, None, None).unwrap();
+        let fb_f_idx = fb_args.iter().position(|a| a == "-f").unwrap();
+        assert!(!fb_args[fb_f_idx + 1].contains("protocol^=m3u8"));
     }
 }

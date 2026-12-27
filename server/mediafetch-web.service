@@ -1,0 +1,23 @@
+[Unit]
+Description=MediaFetch Web Server (YouTube / Facebook / Instagram Downloader)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=matias
+Group=matias
+WorkingDirectory=/opt/proyectos/mediafetch
+Environment=MEDIAFETCH_PORT=8091
+Environment=MEDIAFETCH_HOST=0.0.0.0
+Environment=MEDIAFETCH_DIST_DIR=/opt/proyectos/mediafetch/dist
+Environment=MEDIAFETCH_TMP_DIR=/var/tmp/mediafetch
+Environment=MEDIAFETCH_COOKIES_FILE=/opt/proyectos/mediafetch/cookies.txt
+Environment=MEDIAFETCH_MAX_CONCURRENT=2
+Environment=MEDIAFETCH_TTL_SECONDS=1800
+ExecStart=/usr/bin/python3 /opt/proyectos/mediafetch/app.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

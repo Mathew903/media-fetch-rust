@@ -18,7 +18,7 @@ import {
   isValidHttpUrl,
   normalizeUrlInput,
 } from '../domain/media';
-import { type MediaService, tauriMediaService } from '../services/tauriMediaService';
+import { type MediaService, activeMediaService, isTauriRuntime } from '../services/tauriMediaService';
 
 export type PreviewStatus = 'empty' | 'loading' | 'ready' | 'error';
 
@@ -94,7 +94,7 @@ function extractRawError(error: unknown, fallback: string): string {
   return fallback;
 }
 
-export function useMediaDownloader(service: MediaService = tauriMediaService) {
+export function useMediaDownloader(service: MediaService = activeMediaService) {
   const [dependencies, setDependencies] = useState<DependenciesStatus | null>(null);
   const [platform, setPlatform] = useState<Platform>('youtube');
   const [url, setUrl] = useState<string>('');
@@ -105,7 +105,11 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
   const [selectedVideoHeight, setSelectedVideoHeight] = useState<number | null>(null);
   const [selectedAudioBitrate, setSelectedAudioBitrate] = useState<AudioBitrate>(320);
   const [selectedImageFormat, setSelectedImageFormat] = useState<ImageFormat>('jpg');
-  const [outputDir, setOutputDir] = useState<string>(getStoredOutputDir);
+  const [outputDir, setOutputDir] = useState<string>(() => {
+    const stored = getStoredOutputDir();
+    if (stored) return stored;
+    return isTauriRuntime() ? '' : 'web';
+  });
   const [cookieSource, setCookieSource] = useState<CookieSource>(getStoredCookieSource);
   const [isDownloading, setIsDownloading] = useState<boolean>(false);
   const [activeDownloadId, setActiveDownloadId] = useState<string | null>(null);
@@ -194,11 +198,13 @@ export function useMediaDownloader(service: MediaService = tauriMediaService) {
           const meta = activeMetaRef.current;
           const rawPath = event.filePath?.trim() ?? '';
           const resolvedPath = rawPath || outputDirRef.current;
-          const displayTitle = rawPath
-            ? extractFilename(rawPath)
-            : meta
-              ? `${meta.title}.${meta.ext}`
-              : 'Descarga completada';
+          const isApiFileUrl = rawPath.startsWith('/api/file/');
+          const displayTitle =
+            rawPath && !isApiFileUrl
+              ? extractFilename(rawPath)
+              : meta
+                ? `${meta.title}.${meta.ext}`
+                : 'Descarga completada';
 
           const recentItem: RecentDownload = {
             id: event.downloadId || `dl-${Date.now()}`,

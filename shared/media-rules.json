@@ -1,0 +1,13 @@
+{
+  "concurrentFragments": 4,
+  "retries": 3,
+  "fragmentRetries": 3,
+  "extractorRetries": 2,
+  "trimFilenames": 120,
+  "outputTemplate": "%(title).80s.%(ext)s",
+  "mp4SelectorWithHeight": "bestvideo[height<={h}][vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/bestvideo[height<={h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best",
+  "mp4SelectorBest": "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+  "mp4SelectorYoutubeCookiesWithHeight": "bestvideo[height<={h}][vcodec^=avc1][protocol^=m3u8]+bestaudio[protocol^=m3u8]/bestvideo[height<={h}][protocol^=m3u8]+bestaudio[protocol^=m3u8]/bestvideo[height<={h}][vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/bestvideo[height<={h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best",
+  "mp4SelectorYoutubeCookiesBest": "bestvideo[vcodec^=avc1][protocol^=m3u8]+bestaudio[protocol^=m3u8]/bestvideo[protocol^=m3u8]+bestaudio[protocol^=m3u8]/bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+  "mp3FormatYoutubeCookies": "bestaudio[protocol^=m3u8]/bestaudio/best"
+}

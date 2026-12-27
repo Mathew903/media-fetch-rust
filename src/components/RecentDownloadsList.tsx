@@ -4,12 +4,14 @@ interface RecentDownloadsListProps {
   items: RecentDownload[];
   onOpenFile: (path: string) => void;
   onRevealInExplorer: (path: string) => void;
+  isWebMode?: boolean;
 }
 
 export function RecentDownloadsList({
   items,
   onOpenFile,
   onRevealInExplorer,
+  isWebMode = false,
 }: RecentDownloadsListProps) {
   if (items.length === 0) {
     return null;
@@ -31,20 +33,32 @@ export function RecentDownloadsList({
               </div>
             </div>
             <div className="recent-item-actions">
-              <button
-                type="button"
-                className="btn btn-outline btn-xs"
-                onClick={() => onOpenFile(item.filePath)}
-              >
-                Abrir
-              </button>
-              <button
-                type="button"
-                className="btn btn-outline btn-xs"
-                onClick={() => onRevealInExplorer(item.filePath)}
-              >
-                Carpeta
-              </button>
+              {isWebMode ? (
+                <button
+                  type="button"
+                  className="btn btn-outline btn-xs"
+                  onClick={() => onOpenFile(item.filePath)}
+                >
+                  Descargar
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-xs"
+                    onClick={() => onOpenFile(item.filePath)}
+                  >
+                    Abrir
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-xs"
+                    onClick={() => onRevealInExplorer(item.filePath)}
+                  >
+                    Carpeta
+                  </button>
+                </>
+              )}
             </div>
           </div>
         ))}

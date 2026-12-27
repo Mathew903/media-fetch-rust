@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily MediaFetch Web Auto-Update Timer
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

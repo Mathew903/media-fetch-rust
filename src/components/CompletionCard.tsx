@@ -6,6 +6,7 @@ interface CompletionCardProps {
   onOpenFile: (path: string) => void;
   onRevealInExplorer: (path: string) => void;
   onDismiss: () => void;
+  isWebMode?: boolean;
 }
 
 export function CompletionCard({
@@ -14,6 +15,7 @@ export function CompletionCard({
   onOpenFile,
   onRevealInExplorer,
   onDismiss,
+  isWebMode = false,
 }: CompletionCardProps) {
   const folderName = extractFolderName(outputDir || download.filePath);
 
@@ -37,26 +39,40 @@ export function CompletionCard({
         <div className="completion-info">
           <div className="completion-title">Descarga completada</div>
           <div className="completion-subtitle" title={download.filePath}>
-            {download.title} · Guardado en {folderName}
+            {isWebMode
+              ? `${download.title} · Descargado en el navegador`
+              : `${download.title} · Guardado en ${folderName}`}
           </div>
         </div>
       </div>
 
       <div className="completion-actions">
-        <button
-          type="button"
-          className="btn btn-primary btn-xs"
-          onClick={() => onOpenFile(download.filePath)}
-        >
-          Abrir
-        </button>
-        <button
-          type="button"
-          className="btn btn-outline btn-xs"
-          onClick={() => onRevealInExplorer(download.filePath)}
-        >
-          Ver carpeta
-        </button>
+        {isWebMode ? (
+          <button
+            type="button"
+            className="btn btn-primary btn-xs"
+            onClick={() => onOpenFile(download.filePath)}
+          >
+            Descargar
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="btn btn-primary btn-xs"
+              onClick={() => onOpenFile(download.filePath)}
+            >
+              Abrir
+            </button>
+            <button
+              type="button"
+              className="btn btn-outline btn-xs"
+              onClick={() => onRevealInExplorer(download.filePath)}
+            >
+              Ver carpeta
+            </button>
+          </>
+        )}
         <button
           type="button"
           className="completion-dismiss"

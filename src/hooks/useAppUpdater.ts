@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
+import { isTauriRuntime } from '../services/runtime';
+
+export const UPDATER_RETRY_DELAY_MS = 15_000;
+export const UPDATER_POLL_INTERVAL_MS = 30 * 60 * 1000;
 
 export type UpdaterStatus =
   | 'idle'
@@ -39,47 +43,72 @@ export function useAppUpdater(): UseAppUpdaterResult {
 
   const pendingUpdateRef = useRef<Update | null>(null);
   const isBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const intervalTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const checkForUpdates = useCallback(async (manual = false) => {
-    if (isBusyRef.current) {
-      return;
-    }
-
-    isBusyRef.current = true;
-    if (manual) {
-      setStatus('checking');
-      setError(null);
-    }
-
-    try {
-      const update = await check();
-      if (update) {
-        if (pendingUpdateRef.current && pendingUpdateRef.current !== update) {
-          void pendingUpdateRef.current.close().catch(() => undefined);
-        }
-        pendingUpdateRef.current = update;
-        setAvailableVersion(update.version);
-        setProgress(0);
-        setError(null);
-        setStatus('available');
-      } else {
-        setAvailableVersion(null);
-        setError(null);
-        setStatus(manual ? 'up-to-date' : 'idle');
+  const performCheck = useCallback(
+    async (manual = false): Promise<'available' | 'up-to-date' | 'error' | 'skipped'> => {
+      if (!isTauriRuntime() || isBusyRef.current) {
+        return 'skipped';
       }
-    } catch (err) {
+
+      isBusyRef.current = true;
       if (manual) {
-        setError(getErrorMessage(err));
-        setStatus('error');
-      } else {
-        setStatus('idle');
+        setStatus('checking');
+        setError(null);
       }
-    } finally {
-      isBusyRef.current = false;
-    }
-  }, []);
+
+      try {
+        const update = await check();
+        if (!mountedRef.current) {
+          return 'skipped';
+        }
+        if (update) {
+          if (pendingUpdateRef.current && pendingUpdateRef.current !== update) {
+            void pendingUpdateRef.current.close().catch(() => undefined);
+          }
+          pendingUpdateRef.current = update;
+          setAvailableVersion(update.version);
+          setProgress(0);
+          setError(null);
+          setStatus('available');
+          return 'available';
+        } else {
+          setAvailableVersion(null);
+          setError(null);
+          setStatus(manual ? 'up-to-date' : 'idle');
+          return 'up-to-date';
+        }
+      } catch (err) {
+        if (!mountedRef.current) {
+          return 'skipped';
+        }
+        if (manual) {
+          setError(getErrorMessage(err));
+          setStatus('error');
+        } else {
+          setStatus('idle');
+        }
+        return 'error';
+      } finally {
+        isBusyRef.current = false;
+      }
+    },
+    []
+  );
+
+  const checkForUpdates = useCallback(
+    async (manual = false) => {
+      await performCheck(manual);
+    },
+    [performCheck]
+  );
 
   const installUpdate = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      return;
+    }
     const update = pendingUpdateRef.current;
     if (!update || isBusyRef.current) {
       return;
@@ -131,8 +160,41 @@ export function useAppUpdater(): UseAppUpdaterResult {
   }, [status]);
 
   useEffect(() => {
-    void checkForUpdates(false);
-  }, [checkForUpdates]);
+    if (!isTauriRuntime()) {
+      return;
+    }
+    mountedRef.current = true;
+
+    void performCheck(false).then((outcome) => {
+      if (!mountedRef.current || outcome !== 'error') {
+        return;
+      }
+      retryTimerRef.current = setTimeout(() => {
+        retryTimerRef.current = null;
+        if (mountedRef.current) {
+          void performCheck(false);
+        }
+      }, UPDATER_RETRY_DELAY_MS);
+    });
+
+    intervalTimerRef.current = setInterval(() => {
+      if (mountedRef.current && !pendingUpdateRef.current) {
+        void performCheck(false);
+      }
+    }, UPDATER_POLL_INTERVAL_MS);
+
+    return () => {
+      mountedRef.current = false;
+      if (retryTimerRef.current !== null) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      if (intervalTimerRef.current !== null) {
+        clearInterval(intervalTimerRef.current);
+        intervalTimerRef.current = null;
+      }
+    };
+  }, [performCheck]);
 
   return {
     status,

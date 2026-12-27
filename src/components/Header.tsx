@@ -5,6 +5,7 @@ interface HeaderProps {
   onToggleTheme: () => void;
   onCheckUpdates: () => void;
   isCheckingUpdates: boolean;
+  showUpdateButton?: boolean;
 }
 
 export function Header({
@@ -12,6 +13,7 @@ export function Header({
   onToggleTheme,
   onCheckUpdates,
   isCheckingUpdates,
+  showUpdateButton = true,
 }: HeaderProps) {
   const isDark = theme === 'dark';
 
@@ -38,31 +40,33 @@ export function Header({
       </div>
 
       <div className="header-actions">
-        <button
-          type="button"
-          className="theme-toggle-btn"
-          onClick={onCheckUpdates}
-          disabled={isCheckingUpdates}
-          title="Buscar actualizaciones"
-          aria-label="Buscar actualizaciones"
-        >
-          <svg
-            className={isCheckingUpdates ? 'icon-spin' : undefined}
-            width="16"
-            height="16"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
+        {showUpdateButton && (
+          <button
+            type="button"
+            className="theme-toggle-btn"
+            onClick={onCheckUpdates}
+            disabled={isCheckingUpdates}
+            title="Buscar actualizaciones"
+            aria-label="Buscar actualizaciones"
           >
-            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-            <path d="M3 3v5h5" />
-            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
-            <path d="M16 16h5v5" />
-          </svg>
-        </button>
+            <svg
+              className={isCheckingUpdates ? 'icon-spin' : undefined}
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
+          </button>
+        )}
 
         <button
           type="button"

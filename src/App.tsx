@@ -14,8 +14,11 @@ import { buildDownloadButtonLabel } from './domain/media';
 import { useAppUpdater } from './hooks/useAppUpdater';
 import { useMediaDownloader } from './hooks/useMediaDownloader';
 import { useTheme } from './hooks/useTheme';
+import { isTauriRuntime } from './services/runtime';
 
 export function App() {
+  const isTauri = isTauriRuntime();
+  const isWebMode = !isTauri;
   const { theme, toggleTheme } = useTheme();
   const downloader = useMediaDownloader();
   const updater = useAppUpdater();
@@ -47,17 +50,20 @@ export function App() {
         onToggleTheme={toggleTheme}
         onCheckUpdates={() => void updater.checkForUpdates(true)}
         isCheckingUpdates={updater.status === 'checking'}
+        showUpdateButton={isTauri}
       />
 
       <main className="app-main">
-        <UpdateBanner
-          status={updater.status}
-          availableVersion={updater.availableVersion}
-          progress={updater.progress}
-          error={updater.error}
-          onInstall={() => void updater.installUpdate()}
-          onDismiss={updater.dismiss}
-        />
+        {isTauri && (
+          <UpdateBanner
+            status={updater.status}
+            availableVersion={updater.availableVersion}
+            progress={updater.progress}
+            error={updater.error}
+            onInstall={() => void updater.installUpdate()}
+            onDismiss={updater.dismiss}
+          />
+        )}
 
         {missingDeps.length > 0 && (
           <div className="dependency-warning" role="alert">
@@ -105,18 +111,22 @@ export function App() {
             onImageFormatChange={downloader.setSelectedImageFormat}
           />
 
-          <DestinationRow
-            outputDir={downloader.outputDir}
-            disabled={downloader.isDownloading}
-            onChangeFolder={downloader.handlePickFolder}
-          />
+          {isTauri && (
+            <>
+              <DestinationRow
+                outputDir={downloader.outputDir}
+                disabled={downloader.isDownloading}
+                onChangeFolder={downloader.handlePickFolder}
+              />
 
-          <SessionCookiesRow
-            cookieSource={downloader.cookieSource}
-            disabled={downloader.isDownloading}
-            onChange={downloader.handleCookieSourceChange}
-            onPickCookiesFile={downloader.handlePickCookiesFile}
-          />
+              <SessionCookiesRow
+                cookieSource={downloader.cookieSource}
+                disabled={downloader.isDownloading}
+                onChange={downloader.handleCookieSourceChange}
+                onPickCookiesFile={downloader.handlePickCookiesFile}
+              />
+            </>
+          )}
 
           {downloader.isDownloading && downloader.progress && (
             <ProgressPanel progress={downloader.progress} format={downloader.format} />
@@ -140,6 +150,7 @@ export function App() {
               onOpenFile={downloader.handleOpenFile}
               onRevealInExplorer={downloader.handleRevealInExplorer}
               onDismiss={downloader.handleDismissCompleted}
+              isWebMode={isWebMode}
             />
           )}
 
@@ -183,6 +194,7 @@ export function App() {
           items={downloader.recentDownloads}
           onOpenFile={downloader.handleOpenFile}
           onRevealInExplorer={downloader.handleRevealInExplorer}
+          isWebMode={isWebMode}
         />
       </main>
     </div>

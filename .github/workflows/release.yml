@@ -93,3 +93,20 @@ jobs:
           releaseBody: 'Instalador de MediaFetch para Windows con soporte de actualizaciones automáticas.'
           releaseDraft: false
           prerelease: false
+
+      - name: Package and upload MediaFetch Web bundle
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $stage = Join-Path $env:TEMP "mediafetch-web-stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "shared") | Out-Null
+
+          Copy-Item -Path "dist" -Destination (Join-Path $stage "dist") -Recurse -Force
+          Copy-Item -Path "server/app.py" -Destination (Join-Path $stage "app.py") -Force
+          Copy-Item -Path "shared/media-rules.json" -Destination (Join-Path $stage "shared/media-rules.json") -Force
+          Set-Content -Path (Join-Path $stage "VERSION") -Value "${{ github.ref_name }}" -NoNewline -Encoding UTF8
+
+          tar -czf mediafetch-web.tar.gz -C $stage dist app.py shared VERSION
+          gh release upload "${{ github.ref_name }}" mediafetch-web.tar.gz --clobber

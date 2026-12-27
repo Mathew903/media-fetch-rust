@@ -8,6 +8,10 @@ import type {
   DownloadRequest,
   MediaInfo,
 } from '../domain/media';
+import { isTauriRuntime } from './runtime';
+import { webMediaService } from './webMediaService';
+
+export { isTauriRuntime };
 
 export interface MediaService {
   checkDependencies(): Promise<DependenciesStatus>;
@@ -90,3 +94,7 @@ export const tauriMediaService: MediaService = {
     return unlisten;
   },
 };
+
+export const activeMediaService: MediaService = isTauriRuntime()
+  ? tauriMediaService
+  : webMediaService;

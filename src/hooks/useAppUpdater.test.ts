@@ -1,9 +1,13 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DownloadEvent, Update } from '@tauri-apps/plugin-updater';
 import { check } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
-import { useAppUpdater } from './useAppUpdater';
+import {
+  UPDATER_POLL_INTERVAL_MS,
+  UPDATER_RETRY_DELAY_MS,
+  useAppUpdater,
+} from './useAppUpdater';
 
 vi.mock('@tauri-apps/plugin-updater', () => ({
   check: vi.fn(),
@@ -40,7 +44,26 @@ function createMockUpdate(version: string) {
 describe('useAppUpdater', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
     vi.mocked(relaunch).mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('skips updater calls completely in web mode (non-Tauri runtime)', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+
+    const { result } = renderHook(() => useAppUpdater());
+
+    await act(async () => {
+      await result.current.checkForUpdates(true);
+    });
+
+    expect(check).not.toHaveBeenCalled();
+    expect(result.current.status).toBe('idle');
   });
 
   it('stays idle on silent mount check when no update is available', async () => {
@@ -156,5 +179,61 @@ describe('useAppUpdater', () => {
 
     expect(result.current.status).toBe('idle');
     expect(result.current.error).toBeNull();
+  });
+
+  it('retries silently after 15 seconds when startup check fails', async () => {
+    vi.useFakeTimers();
+    const { update } = createMockUpdate('0.4.0');
+    vi.mocked(check)
+      .mockRejectedValueOnce(new Error('Transient network error'))
+      .mockResolvedValueOnce(update);
+
+    const { result } = renderHook(() => useAppUpdater());
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('idle');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(UPDATER_RETRY_DELAY_MS);
+    });
+
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(result.current.status).toBe('available');
+    expect(result.current.availableVersion).toBe('0.4.0');
+  });
+
+  it('periodically checks for updates every 30 minutes and cleans up timers on unmount', async () => {
+    vi.useFakeTimers();
+    const { update } = createMockUpdate('0.4.0');
+    vi.mocked(check).mockResolvedValueOnce(null).mockResolvedValueOnce(update);
+
+    const { result, unmount } = renderHook(() => useAppUpdater());
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('idle');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(UPDATER_POLL_INTERVAL_MS);
+    });
+
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(result.current.status).toBe('available');
+    expect(result.current.availableVersion).toBe('0.4.0');
+
+    unmount();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(UPDATER_POLL_INTERVAL_MS * 2);
+    });
+
+    expect(check).toHaveBeenCalledTimes(2);
   });
 });
