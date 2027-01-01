@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import html as html_lib
 import json
 import mimetypes
@@ -18,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Iterator
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -178,6 +180,22 @@ def has_cookies_file(path: Path = COOKIES_FILE) -> bool:
         return path.is_file() and path.stat().st_size > 0
     except OSError:
         return False
+
+
+@contextlib.contextmanager
+def temp_cookies_copy(cookies_file: Path | None) -> Iterator[Path | None]:
+    if not cookies_file or not has_cookies_file(cookies_file):
+        yield None
+        return
+
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = TMP_DIR / f"cookies-{uuid.uuid4().hex}.txt"
+    try:
+        shutil.copyfile(cookies_file, tmp_path)
+        os.chmod(tmp_path, 0o600)
+        yield tmp_path
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def get_ytdlp_version(ytdlp_path: str | None) -> str | None:
@@ -920,7 +938,6 @@ def fetch_media_info(url: str) -> dict[str, Any]:
             "yt-dlp binary not found. Please ensure yt-dlp is installed on the server."
         )
 
-    args = build_info_args(trimmed, js_runtime=resolve_js_runtime(), cookies_file=COOKIES_FILE)
     env = os.environ.copy()
     env.update({
         "PYTHONUTF8": "1",
@@ -928,16 +945,20 @@ def fetch_media_info(url: str) -> dict[str, Any]:
         "PYTHONIOENCODING": "utf-8:replace",
     })
 
-    proc = subprocess.run(
-        [ytdlp, *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=300,
-        env=env,
-        check=False,
-    )
+    with temp_cookies_copy(COOKIES_FILE) as effective_cookies:
+        args = build_info_args(
+            trimmed, js_runtime=resolve_js_runtime(), cookies_file=effective_cookies
+        )
+        proc = subprocess.run(
+            [ytdlp, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            env=env,
+            check=False,
+        )
 
     if proc.returncode != 0:
         stderr = (proc.stderr or "").strip()
@@ -1228,35 +1249,12 @@ class DownloadManager:
                 "yt-dlp binary not found. Please ensure yt-dlp is installed on the server."
             )
 
-        args = build_download_args(
-            url=str(req.get("url") or "").strip(),
-            media_format=media_format,
-            output_dir=job.job_dir,
-            video_height=req.get("videoHeight"),
-            audio_bitrate=req.get("audioBitrate"),
-            ffmpeg_path=resolve_ffmpeg(),
-            js_runtime=resolve_js_runtime(),
-            cookies_file=COOKIES_FILE,
-        )
-
         env = os.environ.copy()
         env.update({
             "PYTHONUTF8": "1",
             "PYTHONUNBUFFERED": "1",
             "PYTHONIOENCODING": "utf-8:replace",
         })
-
-        proc = subprocess.Popen(
-            [ytdlp, *args],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            env=env,
-        )
-        job.process = proc
 
         stderr_lines: list[str] = []
         captured_files: list[str] = []
@@ -1296,15 +1294,39 @@ class DownloadManager:
                 except Exception:
                     pass
 
-        t_out = threading.Thread(target=_reader, args=(proc.stdout, False), daemon=True)
-        t_err = threading.Thread(target=_reader, args=(proc.stderr, True), daemon=True)
-        t_out.start()
-        t_err.start()
+        with temp_cookies_copy(COOKIES_FILE) as effective_cookies:
+            args = build_download_args(
+                url=str(req.get("url") or "").strip(),
+                media_format=media_format,
+                output_dir=job.job_dir,
+                video_height=req.get("videoHeight"),
+                audio_bitrate=req.get("audioBitrate"),
+                ffmpeg_path=resolve_ffmpeg(),
+                js_runtime=resolve_js_runtime(),
+                cookies_file=effective_cookies,
+            )
 
-        returncode = proc.wait()
-        t_out.join(timeout=5)
-        t_err.join(timeout=5)
-        job.process = None
+            proc = subprocess.Popen(
+                [ytdlp, *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+            )
+            job.process = proc
+
+            t_out = threading.Thread(target=_reader, args=(proc.stdout, False), daemon=True)
+            t_err = threading.Thread(target=_reader, args=(proc.stderr, True), daemon=True)
+            t_out.start()
+            t_err.start()
+
+            returncode = proc.wait()
+            t_out.join(timeout=5)
+            t_err.join(timeout=5)
+            job.process = None
 
         if job.cancelled:
             job.emit("cancelled", 0.0)

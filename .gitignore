@@ -16,6 +16,10 @@ dist-ssr
 src-tauri/target
 src-tauri/binaries/*.exe
 
+# Python
+__pycache__/
+*.pyc
+
 # Editor
 .vscode/*
 !.vscode/extensions.json

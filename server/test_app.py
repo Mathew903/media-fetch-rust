@@ -1,3 +1,5 @@
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -177,6 +179,40 @@ class TestMediaFetchServer(unittest.TestCase):
             rules["mp3FormatYoutubeCookies"],
             "bestaudio[protocol^=m3u8]/bestaudio/best",
         )
+
+    def test_temp_cookies_copy_creates_writable_copy_and_deletes_on_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp) / "tmp_work"
+            src = Path(tmp) / "cookies.txt"
+            content = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\txyz\n"
+            src.write_text(content, encoding="utf-8")
+            os.chmod(src, 0o444)
+
+            try:
+                with mock.patch.object(app, "TMP_DIR", tmp_dir):
+                    with app.temp_cookies_copy(src) as copied:
+                        self.assertIsNotNone(copied)
+                        assert copied is not None
+                        self.assertNotEqual(copied, src)
+                        self.assertEqual(copied.parent, tmp_dir)
+                        self.assertTrue(copied.is_file())
+                        self.assertEqual(copied.read_text(encoding="utf-8"), content)
+                        self.assertTrue(bool(copied.stat().st_mode & stat.S_IWUSR))
+                        # Confirm it can actually be opened for writing
+                        with copied.open("a", encoding="utf-8") as fh:
+                            fh.write("# appended\n")
+                        copied_path = copied
+
+                    self.assertFalse(copied_path.exists())
+
+                    with app.temp_cookies_copy(None) as none_copy:
+                        self.assertIsNone(none_copy)
+
+                    missing = Path(tmp) / "does-not-exist.txt"
+                    with app.temp_cookies_copy(missing) as missing_copy:
+                        self.assertIsNone(missing_copy)
+            finally:
+                os.chmod(src, 0o600)
 
 
 if __name__ == "__main__":

@@ -49,6 +49,42 @@ pub fn media_rules() -> &'static MediaRules {
     })
 }
 
+struct TempCookieFile(PathBuf);
+
+impl Drop for TempCookieFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn prepare_cookie_source(
+    cookies: Option<&CookieSource>,
+) -> Result<(Option<CookieSource>, Option<TempCookieFile>), String> {
+    if let Some(CookieSource::File { path }) = cookies {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            let tmp = std::env::temp_dir()
+                .join(format!("mediafetch-cookies-{}.txt", Uuid::new_v4()));
+            std::fs::copy(Path::new(trimmed), &tmp)
+                .map_err(|e| format!("Failed to copy cookies file to temp location: {}", e))?;
+            let guard = TempCookieFile(tmp.clone());
+            let mut perms = std::fs::metadata(&tmp)
+                .map_err(|e| format!("Failed to read temp cookies metadata: {}", e))?
+                .permissions();
+            perms.set_readonly(false);
+            std::fs::set_permissions(&tmp, perms)
+                .map_err(|e| format!("Failed to set writable permissions on temp cookies: {}", e))?;
+            return Ok((
+                Some(CookieSource::File {
+                    path: tmp.to_string_lossy().to_string(),
+                }),
+                Some(guard),
+            ));
+        }
+    }
+    Ok((cookies.cloned(), None))
+}
+
 fn has_active_cookies(cookies: Option<&CookieSource>) -> bool {
     match cookies {
         Some(CookieSource::Browser { .. }) => true,
@@ -344,6 +380,8 @@ pub async fn fetch_media_info(
     let ytdlp_path = resolve_ytdlp()
         .ok_or_else(|| "yt-dlp binary not found. Please ensure yt-dlp is installed.".to_string())?;
 
+    let (effective_cookies, _cookie_guard) = prepare_cookie_source(cookies)?;
+
     let mut args = vec![
         "--dump-single-json".to_string(),
         "--no-playlist".to_string(),
@@ -351,7 +389,7 @@ pub async fn fetch_media_info(
         "--skip-download".to_string(),
     ];
     append_js_runtime_args(&mut args, resolve_deno().as_deref());
-    append_cookie_args(&mut args, cookies)?;
+    append_cookie_args(&mut args, effective_cookies.as_ref())?;
     args.push("--".to_string());
     args.push(trimmed_url.to_string());
 
@@ -368,6 +406,7 @@ pub async fn fetch_media_info(
         .output()
         .await
         .map_err(|e| format!("Failed to execute yt-dlp: {}", e))?;
+    drop(_cookie_guard);
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -572,7 +611,15 @@ impl DownloadManager {
         let ffmpeg_location = resolve_ffmpeg().map(|p| ffmpeg_location_from_path(&p));
         let deno_path = resolve_deno();
 
-        let args = build_download_args(&req, ffmpeg_location.as_deref(), deno_path.as_deref())?;
+        let (effective_cookies, cookie_guard) = prepare_cookie_source(req.cookies.as_ref())?;
+        let mut effective_req = req;
+        effective_req.cookies = effective_cookies;
+
+        let args = build_download_args(
+            &effective_req,
+            ffmpeg_location.as_deref(),
+            deno_path.as_deref(),
+        )?;
 
         let _ = app.emit(
             "download-progress",
@@ -592,6 +639,7 @@ impl DownloadManager {
         let task_download_id = download_id.clone();
 
         tauri::async_runtime::spawn(async move {
+            let _cookie_guard = cookie_guard;
             let mut cmd = TokioCommand::new(&ytdlp_path);
             cmd.env("PYTHONUTF8", "1")
                 .env("PYTHONUNBUFFERED", "1")
@@ -1198,5 +1246,64 @@ mod tests {
         let fb_args = build_download_args(&fb_req, None, None).unwrap();
         let fb_f_idx = fb_args.iter().position(|a| a == "-f").unwrap();
         assert!(!fb_args[fb_f_idx + 1].contains("protocol^=m3u8"));
+    }
+
+    #[test]
+    fn prepare_cookie_source_copies_readonly_file_to_writable_temp_and_cleans_up_on_drop() {
+        let src = std::env::temp_dir()
+            .join(format!("mediafetch-src-cookies-{}.txt", Uuid::new_v4()));
+        let sample_content = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n";
+        std::fs::write(&src, sample_content).unwrap();
+
+        let mut src_perms = std::fs::metadata(&src).unwrap().permissions();
+        src_perms.set_readonly(true);
+        std::fs::set_permissions(&src, src_perms).unwrap();
+
+        let source = CookieSource::File {
+            path: src.to_string_lossy().to_string(),
+        };
+
+        let tmp_path = {
+            let (effective, guard) = prepare_cookie_source(Some(&source)).unwrap();
+            assert!(guard.is_some());
+            let tmp_str = match effective {
+                Some(CookieSource::File { path }) => path,
+                other => panic!("expected CookieSource::File, got {:?}", other),
+            };
+            let tmp_path = PathBuf::from(&tmp_str);
+            assert_ne!(tmp_path, src);
+            assert!(tmp_path.is_file());
+            assert_eq!(std::fs::read_to_string(&tmp_path).unwrap(), sample_content);
+            assert!(!std::fs::metadata(&tmp_path).unwrap().permissions().readonly());
+            tmp_path
+        };
+
+        assert!(!tmp_path.exists());
+
+        let mut cleanup_perms = std::fs::metadata(&src).unwrap().permissions();
+        cleanup_perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&src, cleanup_perms);
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn prepare_cookie_source_passes_through_non_file_sources() {
+        let (none_res, none_guard) = prepare_cookie_source(None).unwrap();
+        assert!(none_res.is_none());
+        assert!(none_guard.is_none());
+
+        let browser = CookieSource::Browser {
+            browser: "firefox".to_string(),
+        };
+        let (browser_res, browser_guard) = prepare_cookie_source(Some(&browser)).unwrap();
+        assert_eq!(browser_res, Some(browser));
+        assert!(browser_guard.is_none());
+
+        let empty_file = CookieSource::File {
+            path: "   ".to_string(),
+        };
+        let (empty_res, empty_guard) = prepare_cookie_source(Some(&empty_file)).unwrap();
+        assert_eq!(empty_res, Some(empty_file));
+        assert!(empty_guard.is_none());
     }
 }
